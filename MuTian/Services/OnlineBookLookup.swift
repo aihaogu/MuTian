@@ -69,7 +69,9 @@ enum OnlineBookLookup {
         components.queryItems = items
 
         var request = URLRequest(url: components.url!, timeoutInterval: 20)
-        request.setValue("MuTian/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let client = version.map { "MuTian/\($0)" } ?? "MuTian"
+        request.setValue("\(client) (macOS)", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw OnlineBookLookupError.badResponse(http.statusCode)
