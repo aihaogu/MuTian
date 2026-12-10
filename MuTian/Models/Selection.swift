@@ -2,6 +2,7 @@ import Foundation
 
 enum SidebarSelection: Hashable, Codable {
     case all
+    case folder(String)
     case favorites
     case downloads
     case statistics
@@ -16,7 +17,7 @@ extension SidebarSelection {
         switch self {
         case .downloads, .statistics:
             return false
-        case .all, .favorites, .status, .classification, .source, .series:
+        case .all, .folder, .favorites, .status, .classification, .source, .series:
             return true
         }
     }

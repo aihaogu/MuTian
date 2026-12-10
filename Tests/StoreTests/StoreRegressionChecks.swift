@@ -25,13 +25,48 @@ struct StoreRegressionChecks {
         let base = fm.temporaryDirectory.appendingPathComponent("mutian-store-tests-\(UUID())")
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: base) }
+        try testBrowseCaches(base)
+        try await testMaintenance(base)
         try await testRecovery(base)
         try await testPages(base)
         try await testQueueAndDownloads(base)
         try await testRootRemoval(base)
         try testWriter(base)
         try await testBibliography(base)
+        try await testModernCatalog(base)
+        try await testEditions(base)
         print("PASS: library protection/recovery, page identity/archive, queued imports, download states/defaults/logs, folder removal, persistence flush, bibliographic batch edits")
+    }
+
+    @MainActor
+    static func testBrowseCaches(_ base: URL) throws {
+        let store = LibraryStore(libraryFile: base.appendingPathComponent("browse.json"))
+        var parent = LibraryRoot.new(path: "/books")
+        parent.catalog = .modern
+        var child = LibraryRoot.new(path: "/books/classics")
+        child.catalog = .classic
+        store.roots = [parent, child]
+        var modern = Book.new(title: "A", localPath: "/books/one.epub", fileType: .ebook, pageCount: 0)
+        var classic = Book.new(title: "B", localPath: "/books/classics/two.pdf", fileType: .pdf, pageCount: 2)
+        classic.classificationID = "jing.1"
+        classic.isFavorite = true
+        store.books = [classic, modern]
+        for scope in [CatalogKind.modern, .classic, nil, .modern] {
+            store.catalogScope = scope
+            let expected = scope == .modern ? [modern.id] : scope == .classic ? [classic.id] : [modern.id, classic.id]
+            try require(store.filteredBooks.map(\.id) == expected && store.browseSummary.total == expected.count, "Navigation returned stale rows")
+            try require(store.browseSummary.favoriteCount == (scope == .modern ? 0 : 1), "Favorite scope count changed")
+            try require(store.browseSummary.classificationCounts["jing", default: 0] == (scope == .modern ? 0 : 1), "Parent count is stale")
+        }
+        store.catalogScope = nil
+        store.checkedBookIDs = [classic.id, modern.id]
+        try require(store.batchAvailability == (2, 1), "Batch actions ignored mixed selection")
+        modern.title = "Z"; modern.isFavorite = true
+        store.update(modern)
+        child.catalog = .modern
+        store.roots = [parent, child]
+        try require(store.batchAvailability == (2, 2) && store.browseSummary.favoriteCount == 2, "Root or book change did not invalidate counts")
+        try require(store.filteredBooks.map(\.id) == [classic.id, modern.id], "Retitled edition did not move in cached order")
     }
 
     @MainActor
@@ -66,6 +101,45 @@ struct StoreRegressionChecks {
         try require(store.flush(), "Root removal not flushed")
         let reloaded = LibraryStore(libraryFile: file)
         try require(reloaded.roots.map(\.path) == [other.path] && reloaded.books.count == 1, "Root removal did not survive restart")
+
+        let rootA = base.appendingPathComponent("editions-a")
+        let rootB = base.appendingPathComponent("editions-b")
+        try fm.createDirectory(at: rootA, withIntermediateDirectories: true)
+        try fm.createDirectory(at: rootB, withIntermediateDirectories: true)
+        let twoFormatEpub = rootA.appendingPathComponent("两格式.epub")
+        let twoFormatPDF = rootB.appendingPathComponent("两格式.pdf")
+        let threeFormatEpub = rootA.appendingPathComponent("三格式.epub")
+        let threeFormatPDF = rootB.appendingPathComponent("三格式.pdf")
+        let threeFormatMobi = rootB.appendingPathComponent("三格式.mobi")
+        let vol1 = rootA.appendingPathComponent("第一册.pdf")
+        let vol2 = rootB.appendingPathComponent("第二册.pdf")
+        for file in [twoFormatEpub, twoFormatPDF, threeFormatEpub, threeFormatPDF, threeFormatMobi, vol1, vol2] {
+            try Data("fixture".utf8).write(to: file)
+        }
+        let editionStore = LibraryStore(libraryFile: base.appendingPathComponent("root-editions.json"))
+        for dir in [rootA, rootB] {
+            let preview = await editionStore.makePreview(urls: [dir], kind: .modern)
+            try require(editionStore.confirm(preview, selecting: preview.defaultSelection), "Failed to import edition root")
+        }
+        func bookID(at url: URL) -> UUID {
+            editionStore.books.first { $0.localPath == url.standardizedFileURL.path }!.id
+        }
+        let twoEpubID = bookID(at: twoFormatEpub), twoPDFID = bookID(at: twoFormatPDF)
+        let threeEpubID = bookID(at: threeFormatEpub), threePDFID = bookID(at: threeFormatPDF), threeMobiID = bookID(at: threeFormatMobi)
+        let vol1ID = bookID(at: vol1), vol2ID = bookID(at: vol2)
+        try require(editionStore.linkFormats([[twoEpubID, twoPDFID], [threeEpubID, threePDFID, threeMobiID]]), "Linking cross-root formats failed")
+        try require(editionStore.arrangeVolumes([vol1ID, vol2ID]), "Arranging cross-root volumes failed")
+        let removedRootA = editionStore.roots.first { $0.path == rootA.standardizedFileURL.path }!
+        try require(editionStore.removeRoots([removedRootA.id]), "Removing rootA failed")
+        let survivingTwoPDF = editionStore.books.first { $0.id == twoPDFID }!
+        let survivingThreePDF = editionStore.books.first { $0.id == threePDFID }!
+        let survivingThreeMobi = editionStore.books.first { $0.id == threeMobiID }!
+        let survivingVol2 = editionStore.books.first { $0.id == vol2ID }!
+        try require(survivingTwoPDF.editionGroupID == nil, "Dangling 2-format editionGroupID was not cleared")
+        try require(survivingThreePDF.editionGroupID == threePDFID && survivingThreeMobi.editionGroupID == threePDFID,
+                    "3-format editionGroupID was not re-anchored to surviving primary")
+        try require(survivingVol2.volumeSetID == nil && survivingVol2.volumePosition == nil && editionStore.volumes(of: survivingVol2).isEmpty,
+                    "Single-surviving volumeSetID was not dissolved")
     }
 
     @MainActor
@@ -146,9 +220,9 @@ struct StoreRegressionChecks {
         let second = root.appendingPathComponent("second.txt")
         try Data("old".utf8).write(to: first)
         try Data("second".utf8).write(to: second)
-        let library = LibraryStore(libraryFile: root.appendingPathComponent("library.json"), scanner: { url in
+        let library = LibraryStore(libraryFile: root.appendingPathComponent("library.json"), scanner: { url, roots, overrides, indexed in
             Thread.sleep(forTimeInterval: 0.15)
-            return FolderScanner.scan(root: url)
+            return FolderScanner.scan(root: url, roots: roots, overrides: overrides, indexed: indexed)
         })
         async let one = library.importURLs([first])
         async let two = library.importURLs([second])

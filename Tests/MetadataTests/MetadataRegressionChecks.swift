@@ -16,10 +16,11 @@ struct MetadataRegressionChecks {
         try testFolderContext()
         try testOldLibraryDecodes()
         try testRecognitionProposal()
+        try testSeriesMerge()
         try testCSVRoundTrip()
         try testInvalidCSV()
         try testOnlineParsing()
-        print("PASS: file-name parsing, folder context, v1.0 library decoding, recognition review, CSV round trip, online record parsing")
+        print("PASS: file-name parsing, folder context, v1.0 library decoding, recognition review, series merge, CSV round trip, online record parsing")
     }
 
     /// name → 书名｜卷册｜作者｜朝代｜出版社｜版本｜丛书
@@ -51,7 +52,7 @@ struct MetadataRegressionChecks {
         try expect("点校本《清史稿》. 第03册 . 卷九至卷一六 . 中华书局1976初版", "清史稿｜第3册 卷九至卷一六｜｜｜中华书局｜点校本 1976初版｜")
         try expect("16【新编诸子集成】墨子閒诂（全2册）.清孙诒让撰.孙启治点校.中华书局.2001",
                    "墨子閒诂｜全2册｜孙诒让撰；孙启治点校｜清｜中华书局｜2001｜新编诸子集成")
-        try expect("佛教十三经02：楞严经 (赖永海) ", "楞严经｜｜赖永海｜｜｜｜佛教十三经")
+        try expect("佛教十三经02：楞严经 (赖永海) ", "楞严经｜第2册｜赖永海｜｜｜｜佛教十三经")
         try expect("杂阿含经校释 (王建伟, 金晖, 天竺三藏求那跋陀罗) (Z-Library)", "杂阿含经校释｜｜王建伟、金晖、天竺三藏求那跋陀罗｜｜｜｜")
         try expect("两唐书地理志汇释·吴松弟·(正史地理志汇释丛刊)·安徽教育2002", "两唐书地理志汇释｜｜吴松弟｜｜安徽教育｜2002｜正史地理志汇释丛刊")
         try expect("《清史编年+第七卷（嘉庆朝）》 (《清史编年+第七卷（嘉庆朝）》)", "清史编年｜第七卷（嘉庆朝）｜｜｜｜｜")
@@ -61,6 +62,14 @@ struct MetadataRegressionChecks {
         try expect("从《阿含经》谈如何亲近善知识", "从《阿含经》谈如何亲近善知识｜｜｜｜｜｜")
         try expect("0022", "｜第22册｜｜｜｜｜")
         try expect("固始县志-顺治本-内阁文库藏", "固始县志｜｜｜｜｜顺治本 内阁文库藏｜")
+        try expect("[古籍今注今译丛刊：孟子今注今译(繁体)].史次耘注译.扫描版", "孟子今注今译｜｜史次耘注译｜｜｜繁体｜古籍今注今译丛刊")
+        try expect("中国历代名著全译丛书050 [五代后蜀]赵崇祚辑-花间集全译（房开江注，崔黎民译，贵州人民出版社1997）",
+                   "花间集全译｜第50册｜赵崇祚辑；房开江注；崔黎民译｜后蜀｜贵州人民出版社｜1997｜中国历代名著全译丛书")
+        try expect("中国十大帝王藏书：抱朴子.内篇", "抱朴子.内篇｜｜｜｜｜｜中国十大帝王藏书")
+        try expect("明清抄本孤本戏曲丛刊06.双钉案", "双钉案｜第6册｜｜｜｜｜明清抄本孤本戏曲丛刊")
+        try require(BookNameParser.splitSeriesSerial("四部丛刊B0443") == ("四部丛刊", "B0443")
+            && BookNameParser.splitSeriesSerial("古本戏曲丛刊三集004") == ("古本戏曲丛刊", "三集 第4册")
+            && BookNameParser.splitSeriesSerial("中国文学鉴赏辞典大系(新一版)").serial.isEmpty, "Series serials")
         try require(BookNameParser.chineseNumber("一〇") == 10 && BookNameParser.chineseNumber("二十一") == 21, "Chinese numerals")
     }
 
@@ -118,6 +127,28 @@ struct MetadataRegressionChecks {
         proposal.changes.removeAll { $0.field == .dynasty }
         try require(BookRecognition.apply(proposal, to: &book) && book.title == "金史纪事本末" && book.publisherText == "中华书局"
             && book.dynasty == "金" && book.notes == "keep", "Only accepted fields change")
+    }
+
+    static func testSeriesMerge() throws {
+        func book(_ series: String, _ path: String) -> Book {
+            var b = Book.new(title: path, localPath: "/书库/\(path).pdf", fileType: .pdf, pageCount: 1)
+            b.seriesName = series
+            return b
+        }
+        let books = [
+            book("古籍今注今译丛刊：孟子今注今译(繁体)", "a"), book("古籍今注今译丛刊：老子今注今译(繁体)", "b"),
+            book("中国历代名著全译丛书050", "c"), book("中国历代名著全译丛书", "d"), book("中国历代名著全译丛书", "e"),
+            book("四庫禁燬書叢刊", "f"), book("四库禁毁书丛刊", "g"), book("四库禁毁书丛刊", "h"),
+            book("丛书集成初编", "i")
+        ]
+        var merged = books
+        for proposal in BookRecognition.seriesMergeProposals(for: books) {
+            let index = merged.firstIndex { $0.id == proposal.bookID }!
+            _ = BookRecognition.apply(proposal, to: &merged[index])
+        }
+        try require(Set(merged.compactMap(\.seriesName)) == ["古籍今注今译丛刊", "中国历代名著全译丛书", "四库禁毁书丛刊", "丛书集成初编"],
+            "Variants merge into one name per series: \(Set(merged.compactMap(\.seriesName)))")
+        try require(merged[2].volumeText == "第50册" && merged[0].volumeText.isEmpty, "Serial number moves into 卷册")
     }
 
     static func testCSVRoundTrip() throws {

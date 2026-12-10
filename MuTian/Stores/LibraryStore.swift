@@ -6,9 +6,16 @@ import UniformTypeIdentifiers
 final class LibraryStore: ObservableObject {
     private var isLoading = false
     private let libraryFile: URL
-    private let scanner: @Sendable (URL) -> ScanResult
+    private let scanner: @Sendable (URL, [LibraryRoot], [String: CatalogKind], [String: Book]) -> ScanResult
     private var importTail: Task<LibraryImportResult, Never>?
     private var importToken: UUID?
+    private var activeScan: Task<[ScanResult], Never>?
+    @Published private(set) var scanHistory: [ScanReport] = []
+    var scanReport: ScanReport? { scanHistory.first }
+    private var indexedByPath: [String: Book] {
+        Dictionary(books.map { ($0.localPath, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+    func cancelScan() { activeScan?.cancel() }
     @Published private(set) var loadError: String?
     @Published private(set) var saveError: String?
     private lazy var writer = SnapshotWriter<LibrarySnapshot>(url: libraryFile) { [weak self] error in
@@ -16,20 +23,34 @@ final class LibraryStore: ObservableObject {
     }
     @Published var books: [Book] = [] {
         didSet {
-            booksRevision &+= 1
-            if sortOrderChanged(from: oldValue) { sortRank = nil }
+            invalidateBrowseData()
+            if sortOrderChanged(from: oldValue) { sortedIndices = nil }
             save()
         }
     }
     @Published var roots: [LibraryRoot] = [] {
-        didSet { save() }
+        didSet {
+            rootsBySpecificity = roots.sorted { $0.path.count > $1.path.count }
+            pathKinds.removeAll()
+            invalidateBrowseData()
+            save()
+        }
     }
-    @Published var classifications: [Classification] = ClassificationSeed.all
+    @Published var classifications: [Classification] = ClassificationSeed.all {
+        didSet { summaries.removeAll(); filterCache = nil; batchCache = nil }
+    }
     @Published var selectedBookID: UUID?
     /// ⌘-click multi-selection for batch editing.
     @Published var checkedBookIDs: Set<UUID> = []
     @Published var isBookDetailVisible: Bool = false
     @Published var sidebarSelection: SidebarSelection = .all
+    @Published var catalogScope: CatalogKind? {
+        didSet {
+            if sidebarSelection != .all { sidebarSelection = .all }
+            syncSelectionWithFilter()
+        }
+    }
+    @Published var importRequest: ImportRequest?
     @Published var searchText: String = ""
     @Published var isScanning: Bool = false
     @Published var lastImportMessage: String = ""
@@ -41,16 +62,27 @@ final class LibraryStore: ObservableObject {
     private var booksRevision = 0
     private struct FilterKey: Equatable {
         let revision: Int
+        let scope: CatalogKind?
         let selection: SidebarSelection
         let query: String
         let classificationCount: Int
     }
+    private var scopeCache: [CatalogKind: [Book]] = [:]
+    private var orderedRows: [CatalogKind?: [Book]] = [:]
+    private var summaries: [CatalogKind?: LibraryBrowseSummary] = [:]
+    private var rootsBySpecificity: [LibraryRoot] = []
+    private var pathKinds: [String: CatalogKind] = [:]
+    private var directoryCache: (revision: Int, tree: LibraryDirectories)?
+    private var batchCache: (filter: FilterKey, checked: Set<UUID>, total: Int, modern: Int)?
     private var filterCache: (key: FilterKey, rows: [Book])?
-    /// Position of each book in title/volume order; rebuilt only when titles, volumes or membership change.
-    private var sortRank: [UUID: Int]?
-    private var seriesCache: (revision: Int, value: [(name: String, count: Int)])?
+    private var sortedIndices: [Int]?
     private var publishersCache: (revision: Int, value: [String])?
-    private var sourcesCache: (revision: Int, value: [String])?
+    private func invalidateBrowseData() {
+        booksRevision &+= 1
+        orderedRows.removeAll()
+        scopeCache.removeAll()
+        summaries.removeAll()
+    }
 
     private func sortOrderChanged(from old: [Book]) -> Bool {
         guard old.count == books.count else { return true }
@@ -60,22 +92,105 @@ final class LibraryStore: ObservableObject {
         return false
     }
 
-    private func currentSortRank() -> [UUID: Int] {
-        if let sortRank { return sortRank }
-        let ordered = books.sorted {
-            let order = $0.title.localizedStandardCompare($1.title)
-            if order != .orderedSame { return order == .orderedAscending }
-            return $0.volumeText.localizedStandardCompare($1.volumeText) == .orderedAscending
+    private func sortedEditionRows(in scope: CatalogKind?) -> [Book] {
+        if let cached = orderedRows[scope] { return cached }
+        let rows: [Book]
+        if let scope {
+            rows = sortedEditionRows(in: nil).filter { kind(of: $0) == scope }
+        } else {
+            let files = books
+            if sortedIndices == nil {
+                sortedIndices = files.indices.sorted { left, right in
+                    let order = files[left].title.localizedStandardCompare(files[right].title)
+                    if order != .orderedSame { return order == .orderedAscending }
+                    return files[left].volumeText.localizedStandardCompare(files[right].volumeText) == .orderedAscending
+                }
+            }
+            let groups = editionGroups
+            rows = (sortedIndices ?? []).compactMap { index in
+                let file = files[index]
+                if let id = file.editionGroupID, let primary = groups[id]?.first,
+                   primary.id != file.id, kind(of: file) == .modern { return nil }
+                return file
+            }
         }
-        let rank = Dictionary(uniqueKeysWithValues: ordered.enumerated().map { ($1.id, $0) })
-        sortRank = rank
-        return rank
+        orderedRows[scope] = rows
+        return rows
     }
 
-    init(libraryFile: URL? = nil, scanner: @escaping @Sendable (URL) -> ScanResult = { FolderScanner.scan(root: $0) }) {
+    init(libraryFile: URL? = nil,
+         scanner: @escaping @Sendable (URL, [LibraryRoot], [String: CatalogKind], [String: Book]) -> ScanResult = {
+             FolderScanner.scan(root: $0, roots: $1, overrides: $2, indexed: $3)
+         }) {
         self.scanner = scanner
         self.libraryFile = libraryFile ?? AppPaths.libraryFile
         load()
+    }
+
+    func kind(of book: Book) -> CatalogKind {
+        if let kind = book.catalogOverride ?? pathKinds[book.localPath] { return kind }
+        let kind = rootsBySpecificity.first { $0.contains(book.localPath) }?.kind ?? .classic
+        pathKinds[book.localPath] = kind
+        return kind
+    }
+
+    var scopedFiles: [Book] {
+        guard let catalogScope else { return books }
+        if let cached = scopeCache[catalogScope] { return cached }
+        let rows = books.filter { kind(of: $0) == catalogScope }
+        scopeCache[catalogScope] = rows
+        return rows
+    }
+
+    private var editionCache: (revision: Int, groups: [UUID: [Book]])?
+    private var editionGroups: [UUID: [Book]] {
+        if let editionCache, editionCache.revision == booksRevision { return editionCache.groups }
+        var groups: [UUID: [Book]] = [:]
+        for file in books {
+            if let id = file.editionGroupID, kind(of: file) == .modern { groups[id, default: []].append(file) }
+        }
+        groups = groups.mapValues(EditionCatalog.orderedFiles)
+        editionCache = (booksRevision, groups)
+        return groups
+    }
+
+    func editionFiles(for book: Book) -> [Book] {
+        guard let id = book.editionGroupID, kind(of: book) == .modern else { return [book] }
+        return editionGroups[id] ?? [book]
+    }
+
+    func editionRows(_ files: [Book]) -> [Book] {
+        guard !editionGroups.isEmpty else { return files }
+        var seen: Set<UUID> = []
+        return files.compactMap { file in
+            let primary = editionFiles(for: file)[0]
+            return seen.insert(primary.id).inserted ? primary : nil
+        }
+    }
+
+    private var catalogRowsCache: (revision: Int, scope: CatalogKind?, rows: [Book])?
+    var scopedBooks: [Book] {
+        if let cache = catalogRowsCache, cache.revision == booksRevision, cache.scope == catalogScope { return cache.rows }
+        let rows = editionRows(scopedFiles)
+        catalogRowsCache = (booksRevision, catalogScope, rows)
+        return rows
+    }
+
+    var catalogCount: Int {
+        books.count - editionGroups.values.reduce(0) { $0 + $1.count - 1 }
+    }
+
+    func isFavoriteEdition(_ book: Book) -> Bool {
+        if book.editionGroupID == nil { return book.isFavorite }
+        return editionFiles(for: book).contains(where: \.isFavorite)
+    }
+
+    var modernDirectories: LibraryDirectories {
+        if let directoryCache, directoryCache.revision == booksRevision { return directoryCache.tree }
+        let rows = catalogScope == .modern ? scopedFiles : books.filter { kind(of: $0) == .modern }
+        let tree = LibraryDirectories(books: rows, roots: roots)
+        directoryCache = (booksRevision, tree)
+        return tree
     }
 
     var selectedBook: Book? {
@@ -83,23 +198,15 @@ final class LibraryStore: ObservableObject {
         return filteredBooks.first { $0.id == selectedBookID }
     }
 
-    var sources: [String] {
-        if let sourcesCache, sourcesCache.revision == booksRevision { return sourcesCache.value }
-        let value = Array(Set(books.map(\.sourceName).filter { !$0.isEmpty })).sorted()
-        sourcesCache = (booksRevision, value)
-        return value
+    var browseSummary: LibraryBrowseSummary {
+        if let cached = summaries[catalogScope] { return cached }
+        let summary = LibraryBrowseSummary(store: self)
+        summaries[catalogScope] = summary
+        return summary
     }
 
-    /// 丛书名及其书目数，按名称排序。
-    var seriesCounts: [(name: String, count: Int)] {
-        if let seriesCache, seriesCache.revision == booksRevision { return seriesCache.value }
-        var counts: [String: Int] = [:]
-        for book in books { if let name = book.seriesName { counts[name, default: 0] += 1 } }
-        let value: [(name: String, count: Int)] = counts.map { (name: $0.key, count: $0.value) }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        seriesCache = (booksRevision, value)
-        return value
-    }
+    var sources: [String] { browseSummary.sources }
+    var seriesCounts: [(name: String, count: Int)] { browseSummary.series }
 
     var publishers: [String] {
         if let publishersCache, publishersCache.revision == booksRevision { return publishersCache.value }
@@ -124,7 +231,7 @@ final class LibraryStore: ObservableObject {
 
     var filteredBooks: [Book] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = FilterKey(revision: booksRevision, selection: sidebarSelection, query: query, classificationCount: classifications.count)
+        let key = FilterKey(revision: booksRevision, scope: catalogScope, selection: sidebarSelection, query: query, classificationCount: classifications.count)
         if let filterCache, filterCache.key == key { return filterCache.rows }
         let rows = computeFilteredBooks(query: query)
         filterCache = (key, rows)
@@ -132,19 +239,21 @@ final class LibraryStore: ObservableObject {
     }
 
     private func computeFilteredBooks(query: String) -> [Book] {
-        var rows = books
+        var rows = sortedEditionRows(in: catalogScope)
         switch sidebarSelection {
         case .all:
             break
+        case .folder(let path):
+            rows = rows.filter { editionFiles(for: $0).contains { isPath($0.localPath, insideOrEqualTo: path) } }
         case .favorites:
-            rows = rows.filter(\.isFavorite)
+            rows = rows.filter { isFavoriteEdition($0) }
         case .downloads, .statistics:
             break
         case .status(let status):
             rows = rows.filter { $0.status == status }
         case .classification(let id):
             let ids = Set([id] + classificationDescendants(of: id))
-            rows = rows.filter { ids.contains($0.classificationID) }
+            rows = rows.filter { kind(of: $0) == .classic && ids.contains($0.classificationID) }
         case .source(let source):
             rows = rows.filter { $0.sourceName == source }
         case .series(let series):
@@ -159,6 +268,9 @@ final class LibraryStore: ObservableObject {
                     book.author,
                     book.dynasty,
                     book.edition,
+                    book.translatorText,
+                    book.publicationYearText,
+                    book.isbnText,
                     book.publisherText,
                     book.seriesText,
                     book.sourceName,
@@ -166,27 +278,81 @@ final class LibraryStore: ObservableObject {
                     book.notes,
                     book.tags.joined(separator: " ")
                 ].joined(separator: " ")
-                return haystack.localizedCaseInsensitiveContains(query)
+                if haystack.localizedCaseInsensitiveContains(query) { return true }
+                guard book.editionGroupID != nil else { return false }
+                return editionFiles(for: book).contains {
+                    [$0.localPath, $0.title, $0.notes, $0.author, $0.tags.joined(separator: " ")].joined(separator: " ").localizedCaseInsensitiveContains(query)
+                }
             }
         }
 
-        let rank = currentSortRank()
-        return rows.sorted { (rank[$0.id] ?? .max) < (rank[$1.id] ?? .max) }
+        return rows
     }
 
-    func presentImportPanel() {
-        guard loadError == nil else { presentRecoveryPanel(); return }
+    func chooseImportLocations() -> [URL] {
+        guard loadError == nil else { presentRecoveryPanel(); return [] }
         let panel = NSOpenPanel()
-        panel.title = "导入古籍文件夹或 PDF"
-        panel.message = "选择本地文件夹或 PDF 后导入到资料库。"
+        panel.title = "选择图书文件或文件夹"
+        panel.prompt = "预览"
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
-        if panel.runModal() == .OK {
-            Task {
-                await importURLs(panel.urls)
+        return panel.runModal() == .OK ? panel.urls : []
+    }
+
+    func makePreview(urls: [URL], kind: CatalogKind) async -> ImportPreview {
+        let original = roots
+        var proposed = original
+        for url in urls {
+            let path = url.standardizedFileURL.path
+            if let index = proposed.firstIndex(where: { $0.path == path }) {
+                proposed[index].catalog = kind
+            } else {
+                var root = LibraryRoot.new(path: path, inheriting: LibraryRoot.owning(path, in: proposed))
+                root.catalog = kind
+                proposed.append(root)
             }
         }
+        let rules = proposed
+        let overrides = bookOverrides
+        let indexed = indexedByPath
+        let scan = Task.detached(priority: .userInitiated) {
+            var results: [ScanResult] = []
+            for url in urls {
+                if Task.isCancelled { break }
+                results.append(FolderScanner.scan(root: url, roots: rules, overrides: overrides, preview: true, indexed: indexed))
+            }
+            return results
+        }
+        let results = await withTaskCancellationHandler { await scan.value } onCancel: { scan.cancel() }
+        return ImportPreview(originalRoots: original, proposedRoots: proposed, results: results)
+    }
+
+    private var bookOverrides: [String: CatalogKind] {
+        var result: [String: CatalogKind] = [:]
+        for book in books where book.catalogOverride != nil { result[book.localPath] = book.catalogOverride }
+        return result
+    }
+
+    /// Commit reviewed candidates without pruning existing records. Save inclusion choices for rescans.
+    func confirm(_ preview: ImportPreview, selecting paths: Set<String>) -> Bool {
+        guard loadError == nil, !isScanning, preview.originalRoots == roots, preview.results.allSatisfy(\.isComplete),
+              preview.results.contains(where: { !$0.books.isEmpty || !$0.directories.isEmpty }) else { return false }
+        var rules = preview.proposedRoots
+        let results = preview.results.map { result in
+            var approved = result
+            approved.books = result.books.filter { paths.contains($0.localPath) }
+            for book in result.books {
+                let path = book.localPath
+                guard let owner = LibraryRoot.owning(path, in: rules),
+                      let index = rules.firstIndex(where: { $0.id == owner.id }) else { continue }
+                rules[index].setIncluded(paths.contains(path), for: owner.key(for: path),
+                                         needsConfirmation: result.reviewReasons[path] != nil)
+            }
+            return approved
+        }
+        _ = applyScan(results, roots: rules, checkMissing: false)
+        return true
     }
 
     @discardableResult
@@ -198,7 +364,7 @@ final class LibraryStore: ObservableObject {
         let operation = Task {
             if let previous { _ = await previous.value }
             guard shouldImport() else { return LibraryImportResult.empty }
-            return await self.performImport(urls)
+            return await self.performImport(urls, shouldImport: shouldImport)
         }
         importTail = operation
         let result = await operation.value
@@ -206,79 +372,118 @@ final class LibraryStore: ObservableObject {
         return result
     }
 
-    private func performImport(_ urls: [URL]) async -> LibraryImportResult {
+    private func performImport(_ urls: [URL], shouldImport: @MainActor () -> Bool) async -> LibraryImportResult {
         guard loadError == nil else { return .empty }
-        let accessibleURLs = urls.filter { FileManager.default.isReadableFile(atPath: $0.path) }
-        let unavailableCount = urls.count - accessibleURLs.count
-        guard !accessibleURLs.isEmpty else {
-            lastImportMessage = "文件或目录不可用，请重新定位；已有书目已保留。"
+        isScanning = true
+        lastImportMessage = "正在扫描 \(urls.count) 个位置…"
+        defer { activeScan = nil; isScanning = false }
+        let scan = scanner
+        let rules = roots
+        let indexed = indexedByPath
+        let overrides = bookOverrides
+        let task = Task.detached(priority: .userInitiated) {
+            var results: [ScanResult] = []
+            for url in urls {
+                if Task.isCancelled { break }
+                results.append(scan(url, rules, overrides, indexed))
+            }
+            return results
+        }
+        activeScan = task
+        let results = await task.value
+        guard !task.isCancelled, shouldImport(), rules == roots else {
+            lastImportMessage = "扫描已中止，本批次未写入。"
             return .empty
         }
-        isScanning = true
-        lastImportMessage = "正在扫描 \(urls.count) 个路径..."
+        return applyScan(results, roots: roots, checkMissing: true)
+    }
 
-        let scan = scanner
-        let results = await Task.detached(priority: .userInitiated) {
-            accessibleURLs.map(scan)
-        }.value
-
-        var imported = 0
-        var refreshed = 0
-        var removed = 0
+    private func applyScan(_ results: [ScanResult], roots initialRoots: [LibraryRoot], checkMissing: Bool) -> LibraryImportResult {
+        var report = ScanReport()
         var updatedBooks = books
-        var updatedRoots = roots
-        let requestedPaths = Set(results.filter(\.isComplete).map(\.scannedPath))
+        var byPath = Dictionary(books.indices.map { (books[$0].localPath, $0) }, uniquingKeysWith: { first, _ in first })
+        var updatedRoots = initialRoots
+        let complete = results.filter(\.isComplete)
+        var observed: Set<String> = []
+        let accepted = Set(complete.flatMap { $0.books.map(\.localPath) })
+        let newFiles = complete.flatMap(\.books).filter { byPath[$0.localPath] == nil && $0.fileType != .imageSequence }
+        let newIdentity = Dictionary(grouping: newFiles, by: { $0.scanStamp?.identity })
+        let previousIdentity = Dictionary(grouping: books.indices.filter { books[$0].fileType != .imageSequence },
+                                          by: { books[$0].scanStamp?.identity })
 
         for result in results {
-            if !updatedRoots.contains(where: { $0.path == result.scannedPath }) {
-                updatedRoots.append(.new(path: result.scannedPath))
+            report.account(for: result)
+            guard result.isComplete else { continue }
+            let location = LibraryRoot.owning(result.scannedPath, in: updatedRoots)
+            if location?.path != result.scannedPath {
+                updatedRoots.append(.new(path: result.scannedPath, inheriting: location))
             }
-
+            for i in updatedRoots.indices where isPath(updatedRoots[i].path, insideOrEqualTo: result.scannedPath) {
+                let root = updatedRoots[i]
+                let dirs = result.directories.filter(root.contains).map(root.key(for:))
+                updatedRoots[i].directories = dirs.isEmpty ? nil : dirs.sorted()
+                updatedRoots[i].lastScannedAt = Date()
+            }
+            observed.formUnion(result.fileOwners.values)
             for candidate in result.books {
-                if let index = updatedBooks.firstIndex(where: { $0.localPath == candidate.localPath }) {
-                    if mergeScannedBook(candidate, into: &updatedBooks[index]) {
-                        refreshed += 1
+                let path = candidate.localPath
+                if let index = byPath[path] {
+                    if updatedBooks[index].fileMissing == true { report.restored.insert(path) }
+                    updatedBooks[index].fileMissing = nil
+                    if !result.reused.contains(path), mergeScannedBook(candidate, into: &updatedBooks[index]) {
+                        report.modified.insert(path)
                     }
+                } else if let identity = candidate.scanStamp?.identity, candidate.fileType != .imageSequence,
+                          Set(newIdentity[identity, default: []].map(\.localPath)).count == 1,
+                          let old = previousIdentity[identity], old.count == 1,
+                          let index = old.first, updatedBooks[index].fileType == candidate.fileType,
+                          (updatedBooks[index].fileMissing == true || complete.contains(where: { isPath(updatedBooks[index].localPath, insideOrEqualTo: $0.scannedPath) })),
+                          !FileManager.default.fileExists(atPath: updatedBooks[index].localPath) {
+                    let oldPath = updatedBooks[index].localPath
+                    report.moved[oldPath] = path
+                    byPath.removeValue(forKey: oldPath)
+                    byPath[path] = index
+                    updatedBooks[index].localPath = path
+                    updatedBooks[index].fileMissing = nil
+                    _ = mergeScannedBook(candidate, into: &updatedBooks[index])
                 } else {
+                    byPath[path] = updatedBooks.count
                     updatedBooks.append(candidate)
-                    imported += 1
+                    report.added.insert(path)
                 }
             }
-
-            let scannedPaths = Set(result.books.map(\.localPath))
-            let beforePruneCount = updatedBooks.count
-            if result.isComplete {
-                updatedBooks.removeAll { book in
-                    isPath(book.localPath, insideOrEqualTo: result.scannedPath) && !scannedPaths.contains(book.localPath)
-                }
-            }
-            removed += beforePruneCount - updatedBooks.count
         }
-
-        for index in updatedRoots.indices {
-            if requestedPaths.contains(updatedRoots[index].path) {
-                updatedRoots[index].lastScannedAt = Date()
+        if checkMissing {
+            for index in updatedBooks.indices {
+                let path = updatedBooks[index].localPath
+                guard !observed.contains(path), !accepted.contains(path) else { continue }
+                let exists = FileManager.default.fileExists(atPath: path)
+                let covered = complete.contains(where: { isPath(path, insideOrEqualTo: $0.scannedPath) })
+                let unavailableFile = report.unavailable.contains(path) && !exists && updatedBooks[index].fileType != .imageSequence &&
+                    FileManager.default.isReadableFile(atPath: URL(fileURLWithPath: path).deletingLastPathComponent().path)
+                guard unavailableFile || (covered && (!exists || updatedBooks[index].fileType == .imageSequence)) else { continue }
+                updatedBooks[index].fileMissing = true
+                report.missing.insert(path)
             }
         }
-
-        isLoading = true
-        roots = updatedRoots
-        books = updatedBooks
-        isLoading = false
+        report.finish()
+        scanHistory = [report] + scanHistory.prefix(7)
+        if !complete.isEmpty || books != updatedBooks {
+            isLoading = true
+            roots = updatedRoots
+            if books != updatedBooks { books = updatedBooks }
+            isLoading = false
+            syncSelectionWithFilter()
+        }
         save()
-        isScanning = false
-        lastImportMessage = "导入完成：新增 \(imported) 部，更新 \(refreshed) 部，移除失效条目 \(removed) 部。"
-        if unavailableCount > 0 || results.contains(where: { !$0.isComplete }) {
-            lastImportMessage += " 部分路径不可用，相关旧书目已保留。"
-        }
-        syncSelectionWithFilter()
-        let scannedPaths = Set(results.flatMap { $0.books.map(\.localPath) })
-        return LibraryImportResult(bookIDs: books.filter { scannedPaths.contains($0.localPath) }.map(\.id))
+        lastImportMessage = "新增 \(report.added.count) · 修改 \(report.modified.count) · 移动 \(report.moved.count) · 失联 \(report.missing.count) · 找回 \(report.restored.count)"
+        if !report.unavailable.isEmpty { lastImportMessage += " · \(report.unavailable.count) 个位置未完整扫描，保留原索引" }
+        return LibraryImportResult(bookIDs: updatedBooks.filter { accepted.contains($0.localPath) }.map(\.id))
     }
 
     func rescanKnownRoots() async {
-        let urls = roots.map { URL(fileURLWithPath: $0.path) }
-        await importURLs(urls)
+        let outermost = roots.filter { root in !roots.contains { $0.path != root.path && $0.contains(root.path) } }
+        await importURLs(outermost.map { URL(fileURLWithPath: $0.path) })
     }
 
     func rescan(_ root: LibraryRoot) async {
@@ -286,7 +491,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func bookCount(in root: LibraryRoot) -> Int {
-        books.filter { isPath($0.localPath, insideOrEqualTo: root.path) }.count
+        editionRows(books.filter { root.contains($0.localPath) }).count
     }
 
     /// Books that would leave the library if these roots were removed; books still covered by another root stay.
@@ -314,19 +519,61 @@ final class LibraryStore: ObservableObject {
             }
         }
         let removedCount = roots.filter { ids.contains($0.id) }.count
+        var remainingBooks = books.filter { !removedBookIDs.contains($0.id) }
+        pruneDanglingEditionLinks(in: &remainingBooks, removedBookIDs: removedBookIDs)
         isLoading = true
         roots.removeAll { ids.contains($0.id) }
-        books.removeAll { removedBookIDs.contains($0.id) }
+        books = remainingBooks
         isLoading = false
         save()
         syncSelectionWithFilter()
-        lastImportMessage = "已移除 \(removedCount) 个文件夹，资料库减少 \(removedBookIDs.count) 部；磁盘上的文件未改动。"
+        lastImportMessage = "已移除 \(removedCount) 个文件夹，移出 \(removedBookIDs.count) 条文件记录；磁盘上的文件未改动。"
         return true
+    }
+
+    private func pruneDanglingEditionLinks(in books: inout [Book], removedBookIDs: Set<UUID>) {
+        for i in books.indices {
+            if let separated = books[i].separatedFormatIDs {
+                let remaining = separated.subtracting(removedBookIDs)
+                books[i].separatedFormatIDs = remaining.isEmpty ? nil : remaining
+            }
+        }
+        let byEdition = Dictionary(
+            grouping: books.indices.filter { books[$0].editionGroupID != nil },
+            by: { books[$0].editionGroupID! }
+        )
+        for (_, indices) in byEdition {
+            if indices.count <= 1 {
+                for i in indices { books[i].editionGroupID = nil }
+            } else {
+                let newPrimary = EditionCatalog.orderedFiles(indices.map { books[$0] })[0].id
+                for i in indices { books[i].editionGroupID = newPrimary }
+            }
+        }
+        let byVolumeSet = Dictionary(
+            grouping: books.indices.filter { books[$0].volumeSetID != nil },
+            by: { books[$0].volumeSetID! }
+        )
+        for (_, indices) in byVolumeSet {
+            let distinctEditions = Set(indices.map { books[$0].editionGroupID ?? books[$0].id })
+            if distinctEditions.count < 2 {
+                for i in indices {
+                    books[i].volumeSetID = nil
+                    books[i].volumePosition = nil
+                }
+            }
+        }
     }
 
     func update(_ book: Book) {
         guard loadError == nil, let index = books.firstIndex(where: { $0.id == book.id }) else { return }
         var updated = book
+        if let sources = updated.publicationSources {
+            updated.publicationSources = sources.filter { key, evidence in
+                guard let field = BookField(rawValue: key) else { return true }
+                return updated[keyPath: field.keyPath] == evidence.value
+            }
+        }
         updated.updatedAt = Date()
         books[index] = updated
     }
@@ -337,6 +584,24 @@ final class LibraryStore: ObservableObject {
     var batchTargetBooks: [Book] {
         guard !checkedBookIDs.isEmpty else { return filteredBooks }
         return books.filter { checkedBookIDs.contains($0.id) }
+    }
+
+    /// Toolbar actions keep the selection as IDs and only materialize their target files when invoked.
+    var batchAvailability: (total: Int, modern: Int) {
+        let rows = filteredBooks
+        guard let key = filterCache?.key else { return (0, 0) }
+        if let cached = batchCache, cached.filter == key, cached.checked == checkedBookIDs {
+            return (cached.total, cached.modern)
+        }
+        let selected = !checkedBookIDs.isEmpty
+        let targets = selected ? batchTargetBooks : rows
+        let modern: Int
+        if !selected, catalogScope == .modern { modern = targets.count }
+        else if !selected, catalogScope == .classic { modern = 0 }
+        else if !selected, key.selection == .all, key.query.isEmpty { modern = browseSummary.modernCount }
+        else { modern = targets.reduce(0) { $0 + (kind(of: $1) == .modern ? 1 : 0) } }
+        batchCache = (key, checkedBookIDs, targets.count, modern)
+        return (targets.count, modern)
     }
 
     func toggleChecked(_ book: Book) {
@@ -398,7 +663,7 @@ final class LibraryStore: ObservableObject {
 
     @discardableResult
     func renameSeries(_ oldName: String, to newName: String) -> Int {
-        let ids = Set(books.filter { $0.seriesName == oldName }.map(\.id))
+        let ids = Set(scopedBooks.filter { $0.seriesName == oldName }.map(\.id))
         let count = batchUpdate(ids, values: [.series: newName])
         if count > 0, sidebarSelection == .series(oldName) {
             sidebarSelection = newName.nilIfEmpty.map { .series($0) } ?? .all
@@ -436,7 +701,7 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    private func backupLibrary(named name: String) -> Bool {
+    func backupLibrary(named name: String) -> Bool {
         guard flush() else { return false }
         guard FileManager.default.fileExists(atPath: libraryFile.path) else { return true }
         do {
@@ -451,9 +716,22 @@ final class LibraryStore: ObservableObject {
     }
 
     func toggleFavorite(_ book: Book) {
-        var edited = book
-        edited.isFavorite.toggle()
-        update(edited)
+        guard loadError == nil else { return }
+        let ids = Set(editionFiles(for: book).map(\.id))
+        let favorite = !isFavoriteEdition(book)
+        var updated = books
+        for index in updated.indices where ids.contains(updated[index].id) {
+            updated[index].isFavorite = favorite
+            updated[index].updatedAt = Date()
+        }
+        books = updated
+    }
+
+    func recordPDFPageCount(_ count: Int, for book: Book) {
+        guard count > 0, let index = books.firstIndex(where: { $0.id == book.id }),
+              books[index].fileType == .pdf, books[index].localPath == book.localPath,
+              books[index].scanStamp == book.scanStamp, books[index].pageCount != count else { return }
+        books[index].pageCount = count
     }
 
     func updateReadProgress(bookID: UUID, page: Int) {
@@ -466,7 +744,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func selectBook(_ book: Book) {
-        selectedBookID = book.id
+        selectedBookID = editionFiles(for: book)[0].id
         isBookDetailVisible = true
     }
 
@@ -486,32 +764,61 @@ final class LibraryStore: ObservableObject {
         panel.canChooseFiles = book.fileType != .imageSequence
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard loadError == nil, flush() else { return }
-        var snapshot = LibrarySnapshot(books: books, roots: roots)
-        guard LibraryPathRepair.repair(&snapshot, from: URL(fileURLWithPath: book.localPath), to: url) > 0 else { return }
-        do {
-            let backup = libraryFile.deletingLastPathComponent().appendingPathComponent("library-before-relocation-\(UUID().uuidString).json")
-            try FileManager.default.copyItem(at: libraryFile, to: backup)
-        } catch {
-            lastImportMessage = "无法备份资料库，未修改文件位置：\(error.localizedDescription)"
-            return
+        _ = relocate(book, to: url)
+    }
+
+    @discardableResult
+    func relocate(_ book: Book, to url: URL) -> Bool {
+        let target = url.standardizedFileURL
+        guard loadError == nil, !isScanning, let index = books.firstIndex(where: { $0.id == book.id }),
+              books[index].localPath == book.localPath, !FileManager.default.fileExists(atPath: book.localPath),
+              FileManager.default.isReadableFile(atPath: target.path) else { return false }
+        guard !books.contains(where: { $0.localPath == target.path }) else {
+            lastImportMessage = "目标路径已有独立书目，请核对两条记录。"
+            return false
         }
+        var directory: ObjCBool = false
+        _ = FileManager.default.fileExists(atPath: target.path, isDirectory: &directory)
+        if book.fileType == .imageSequence {
+            guard directory.boolValue, let entries = try? FileManager.default.contentsOfDirectory(at: target, includingPropertiesForKeys: nil),
+                  entries.contains(where: FileTypeDetector.isImage) else { return false }
+        } else if directory.boolValue || target.pathExtension.lowercased() != URL(fileURLWithPath: book.localPath).pathExtension.lowercased() {
+            lastImportMessage = "请选择相同格式的原文件。"
+            return false
+        }
+        let oldKind = kind(of: books[index])
+        var snapshot = LibrarySnapshot(books: [books[index]], roots: roots.filter { $0.path == book.localPath })
+        guard LibraryPathRepair.repair(&snapshot, from: URL(fileURLWithPath: book.localPath), to: target) > 0,
+              backupLibrary(named: "relocation") else { return false }
+        var locations = roots.filter { $0.path != book.localPath }
+        let owner = LibraryRoot.owning(target.path, in: locations)
+        if owner?.path != target.path, let relocatedRoot = snapshot.roots.first { locations.append(relocatedRoot) }
+        else if owner == nil {
+            var root = LibraryRoot.new(path: target.path)
+            root.catalog = oldKind
+            locations.append(root)
+        }
+        if LibraryRoot.owning(target.path, in: locations)?.kind != oldKind { snapshot.books[0].catalogOverride = oldKind }
+        snapshot.books[0].scanStamp = nil
+        snapshot.books[0].fileMissing = nil
         isLoading = true
-        books = snapshot.books
-        roots = snapshot.roots
+        books[index] = snapshot.books[0]
+        roots = locations
         isLoading = false
         save()
+        lastImportMessage = "已重新定位《\(book.title)》。"
+        return true
     }
 
     func countsByTopClassification() -> [(String, Int)] {
+        let counts = browseSummary.classificationCounts
         let topNodes = children(of: nil).filter { $0.id != Classification.defaultUnclassifiedID }
-        return topNodes.map { node in
-            let ids = Set([node.id] + classificationDescendants(of: node.id))
-            return (node.name, books.filter { ids.contains($0.classificationID) }.count)
-        } + [("未分类", books.filter { $0.classificationID == Classification.defaultUnclassifiedID }.count)]
+        return topNodes.map { ($0.name, counts[$0.id, default: 0]) }
+            + [("未分类", counts[Classification.defaultUnclassifiedID, default: 0])]
     }
 
     func syncSelectionWithFilter() {
+        guard selectedBookID != nil || !checkedBookIDs.isEmpty else { return }
         let rows = filteredBooks
         if !checkedBookIDs.isEmpty {
             checkedBookIDs.formIntersection(rows.map(\.id))
@@ -539,6 +846,14 @@ final class LibraryStore: ObservableObject {
             changed = true
         }
 
+        if let stamp = scanned.scanStamp {
+            if let previous = current.scanStamp, stamp.identity != previous.identity ||
+                stamp.bytes != previous.bytes || stamp.modified != previous.modified {
+                changed = true
+                if current.fileType == .pdf { current.pageCount = 0 }
+            }
+            current.scanStamp = stamp
+        }
         if current.pageCount <= 0, scanned.pageCount > 0 {
             current.pageCount = scanned.pageCount
             changed = true
@@ -593,6 +908,7 @@ final class LibraryStore: ObservableObject {
             isLoading = true
             books = snapshot.books
             roots = snapshot.roots
+            scanHistory = snapshot.scans ?? []
             isLoading = false
             if changes > 0 { save() }
         } catch {
@@ -624,6 +940,7 @@ final class LibraryStore: ObservableObject {
         isLoading = true
         books = snapshot.books
         roots = snapshot.roots
+        scanHistory = snapshot.scans ?? []
         isLoading = false
         loadError = nil
         saveError = nil
@@ -639,7 +956,7 @@ final class LibraryStore: ObservableObject {
 
     private func save() {
         guard !isLoading, loadError == nil else { return }
-        writer.schedule(LibrarySnapshot(books: books, roots: roots))
+        writer.schedule(LibrarySnapshot(books: books, roots: roots, scans: scanHistory.isEmpty ? nil : scanHistory))
     }
 }
 

@@ -14,12 +14,14 @@ struct MetadataCandidate {
 }
 
 enum MetadataParser {
-    static func parseMetadata(for itemURL: URL, root: URL) -> MetadataCandidate {
+    static func parseMetadata(for itemURL: URL, root: URL, kind: CatalogKind = .classic) -> MetadataCandidate {
         let metadataDirectory = FileTypeDetector.isSupportedBookFile(itemURL)
             ? itemURL.deletingLastPathComponent()
             : itemURL
+        let inferred = inferMetadata(for: itemURL, root: root, kind: kind)
+        // A modern shelf can contain unrelated files alongside a single directory-level manifest.
+        if kind == .modern && FileTypeDetector.isSupportedBookFile(itemURL) { return inferred }
         var metadata = parseMetadata(in: metadataDirectory)
-        let inferred = inferMetadata(for: itemURL, root: root)
         fillMissing(&metadata, with: inferred)
         return metadata
     }
@@ -74,14 +76,14 @@ enum MetadataParser {
         return nil
     }
 
-    private static func inferMetadata(for itemURL: URL, root: URL) -> MetadataCandidate {
+    private static func inferMetadata(for itemURL: URL, root: URL, kind: CatalogKind) -> MetadataCandidate {
         let parsed = BookNameParser.parse(itemURL: itemURL, root: root)
         var candidate = MetadataCandidate(
             title: displayTitle(parsed),
             author: parsed.author.nilIfEmpty,
             dynasty: parsed.dynasty.nilIfEmpty,
             edition: parsed.edition.nilIfEmpty,
-            classificationID: inferClassificationID(for: itemURL, root: root),
+            classificationID: kind == .classic ? inferClassificationID(for: itemURL, root: root) : nil,
             sourceName: nil,
             sourceURL: nil
         )

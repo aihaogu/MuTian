@@ -85,11 +85,24 @@ enum BookNameParser {
         }
         text = stripLeadingIndex(text)
 
-        // 佛教十三经01：金刚经·心经 — series, position, then the work itself.
-        if let groups = captures(text, #"^([^\s：:\-_·.]{2,12}?)\s*[0-9]{1,3}\s*[：:]\s*(.+)$"#), groups.count == 2,
+        // [古籍今注今译丛刊：孟子今注今译(繁体)].史次耘注译 — a bracketed “丛书：书名” at the start.
+        if let groups = captures(text, #"^[\[［【]([^\]］】：:]{2,30})[：:]\s*([^\]］】]+)[\]］】](.*)$"#), groups.count == 3,
            containsSeriesKeyword(groups[0]) {
             result.series = groups[0]
+            text = groups[1] + groups[2]
+        }
+        // 佛教十三经01：金刚经·心经、中国十大帝王藏书：抱朴子、四部丛刊B0443：谢枋得叠山集 — series, then the work.
+        else if let groups = captures(text, #"^([^\s：:\-_·.\[\]]{2,30}?)\s*[：:]\s*(.+)$"#), groups.count == 2,
+                containsSeriesKeyword(groups[0]) {
+            result.series = groups[0]
             text = groups[1]
+        }
+        // 中国历代名著全译丛书050 [晋]葛洪辑-西京杂记全译、古逸丛书01.卷首.尔雅、明清抄本孤本戏曲丛刊06.双钉案
+        else if let groups = captures(text, #"^(\p{Han}{2,20}(?:"# + seriesKeywordPattern + #"))\s*([0-9]+(?:\.[0-9]+)?|[一二三四五六七八九十]+集[0-9]*)[\s\.．_\-]+(.+)$"#),
+                groups.count == 3 {
+            result.series = groups[0]
+            result.volume = serialVolume(groups[1])
+            text = groups[2]
         }
 
         var segments = tokenize(text)
@@ -124,6 +137,9 @@ enum BookNameParser {
         text = protectTitleMarks(text)
         // Protect decimal points such as 2014.01 and full-stop separators inside numbers.
         text = text.replacingOccurrences(of: #"([0-9])\.([0-9])"#, with: "$1\u{1F}$2", options: .regularExpression)
+        // [三国·魏]、[南朝·梁]、[五代后蜀] → [三国魏]、[南朝梁]、[后蜀]
+        text = text.replacingOccurrences(of: #"([\[［〔【（(]\s*)(三国|南朝|北朝|五代)\s*[·・.]?\s*(\p{Han}{1,2})(\s*[\]］〕】）)])"#, with: "$1$2$3$4", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"([\[［〔【（(]\s*)五代(后梁|后唐|后晋|后汉|后周|后蜀|前蜀|南唐|吴越)(\s*[\]］〕】）)])"#, with: "$1$2$3", options: .regularExpression)
         // [唐]、［宋］、（清）、(明) before a name become a dynasty prefix on the following segment.
         text = text.replacingOccurrences(
             of: #"[\[［〔【（(]\s*("# + dynastyPattern + #")\s*[\]］〕】）)]\s*[_\s]*"#,
@@ -228,6 +244,19 @@ enum BookNameParser {
     // MARK: Classification
 
     private static func classify(_ segments: inout [Segment]) {
+        // （房开江注，崔黎民译，贵州人民出版社1997） — people and a publisher in one bracket.
+        segments = segments.flatMap { segment -> [Segment] in
+            guard segment.isParenthetical, !segment.text.contains(dynastyMarker) else { return [segment] }
+            let parts = segment.text.split(whereSeparator: { "，,;；".contains($0) })
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            guard parts.count > 1, parts.contains(where: isPublisher) else { return [segment] }
+            return parts.map { part in
+                var piece = Segment(text: part, separator: "，", isParenthetical: true)
+                piece.extra = segment.extra
+                return piece
+            }
+        }
         // 点校本《清史稿》、《全唐诗》十三 — an explicitly marked title, maybe followed by a volume.
         segments = segments.flatMap { segment -> [Segment] in
             guard !segment.isParenthetical,
@@ -574,7 +603,34 @@ enum BookNameParser {
         }
         result.edition = result.edition.trimmingCharacters(in: CharacterSet(charactersIn: " .·-_，,"))
         result.publisher = result.publisher.trimmingCharacters(in: CharacterSet(charactersIn: " .·-_，,"))
+        let (series, serial) = splitSeriesSerial(result.series)
+        result.series = series
+        if !serial.isEmpty, !result.volume.contains(serial) {
+            result.volume = joinNonEmpty(serial, result.volume)
+        }
         if result.series == result.title { result.series = "" }
+        // 第2册 第2册 → 第2册
+        var parts: [String] = []
+        for part in result.volume.split(separator: " ").map(String.init) where !parts.contains(part) { parts.append(part) }
+        result.volume = parts.joined(separator: " ")
+    }
+
+    /// 中国历代名著全译丛书050 → (中国历代名著全译丛书, 第50册)；四部丛刊B0443 → (四部丛刊, B0443)；
+    /// 古本戏曲丛刊三集004 → (古本戏曲丛刊, 三集 第4册)。Names without a series word are left alone.
+    static func splitSeriesSerial(_ raw: String) -> (series: String, serial: String) {
+        let series = raw.trimmingCharacters(in: .whitespaces)
+        guard let groups = captures(series, "^(.*?(?:" + seriesKeywordPattern + #"))\s*([0-9]+(?:\.[0-9]+)?|[A-Za-z][0-9]+|[一二三四五六七八九十]+集[0-9]*|\[[0-9]+\])$"#),
+              groups.count == 2, groups[0].count >= 3 else { return (series, "") }
+        return (groups[0], serialVolume(groups[1]))
+    }
+
+    private static func serialVolume(_ raw: String) -> String {
+        let text = raw.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+        if let groups = captures(text, #"^([一二三四五六七八九十]+集)([0-9]*)$"#), groups.count == 2 {
+            return groups[1].isEmpty ? groups[0] : "\(groups[0]) 第\(Int(groups[1]) ?? 0)册"
+        }
+        if let value = Int(text) { return "第\(value)册" }
+        return text
     }
 
     // MARK: Folder context
@@ -624,7 +680,7 @@ enum BookNameParser {
 
     static let dynastyNames = [
         "先秦", "春秋", "战国", "秦", "西汉", "东汉", "汉", "三国魏", "三国蜀", "三国吴", "三国", "曹魏", "蜀汉",
-        "西晋", "东晋", "晋", "南朝宋", "南朝齐", "南朝梁", "南朝陈", "刘宋", "南齐", "萧梁", "南北朝", "北魏",
+        "西晋", "东晋", "晋", "前秦", "后秦", "南朝宋", "南朝齐", "南朝梁", "南朝陈", "北朝魏", "刘宋", "南齐", "萧梁", "南北朝", "北魏",
         "东魏", "西魏", "北齐", "北周", "隋", "唐", "五代", "后梁", "后唐", "后晋", "后汉", "后周", "南唐", "前蜀",
         "后蜀", "吴越", "北宋", "南宋", "宋", "辽", "西夏", "金", "元", "明", "南明", "清", "民国",
         "梁", "陈", "齐", "魏", "周", "吴", "蜀"
@@ -732,6 +788,8 @@ enum BookNameParser {
         "丛书", "叢書", "丛刊", "叢刊", "丛编", "集成", "文库", "藏书", "选刊", "二十四史", "二十五史",
         "十三经", "名著", "大系", "备要", "汇刊"
     ]
+
+    static let seriesKeywordPattern = seriesKeywords.joined(separator: "|")
 
     static func containsSeriesKeyword(_ text: String) -> Bool {
         seriesKeywords.contains { text.contains($0) }

@@ -1,9 +1,8 @@
 import Foundation
 
 enum PageRecordMerger {
-    static func fileIdentity(at url: URL) -> String? {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let volume = attributes[.systemNumber] as? NSNumber,
+    static func fileIdentity(in attributes: [FileAttributeKey: Any]) -> String? {
+        guard let volume = attributes[.systemNumber] as? NSNumber,
               let inode = attributes[.systemFileNumber] as? NSNumber,
               let created = attributes[.creationDate] as? Date else { return nil }
         return "\(volume):\(inode):\(created.timeIntervalSince1970)"

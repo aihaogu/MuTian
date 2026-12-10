@@ -4,74 +4,85 @@ struct SidebarView: View {
     @EnvironmentObject private var libraryStore: LibraryStore
     @EnvironmentObject private var downloadStore: DownloadTaskStore
     @State private var expandedClassificationIDs: Set<String> = []
+    @State private var expandedDirectoryPaths: Set<String> = []
     @State private var renamingSeries: String?
     @State private var newSeriesName = ""
 
     var body: some View {
-        let counts = ClassificationCounts(books: libraryStore.books, store: libraryStore)
+        let summary = libraryStore.browseSummary
 
-        List {
-            Section {
-                SidebarNavRow(title: "浏览", systemImage: "books.vertical", count: libraryStore.books.count)
-                    .sidebarDestination(.all, in: libraryStore)
-                SidebarNavRow(
-                    title: "收藏",
-                    systemImage: "star",
-                    count: libraryStore.books.filter(\.isFavorite).count
-                )
-                .sidebarDestination(.favorites, in: libraryStore)
-                SidebarNavRow(title: "下载", systemImage: "arrow.down.circle") {
-                    if downloadStore.hasRunningTasks {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .help("有下载任务正在运行")
-                    }
-                }
-                .sidebarDestination(.downloads, in: libraryStore)
-                SidebarNavRow(title: "统计", systemImage: "chart.bar")
-                    .sidebarDestination(.statistics, in: libraryStore)
-            }
-
-            Section {
-                ForEach(libraryStore.children(of: nil)) { node in
-                    ClassificationSidebarRow(
-                        node: node,
-                        counts: counts,
-                        expandedClassificationIDs: $expandedClassificationIDs
-                    )
-                }
-            } header: {
-                Text("四库")
-                    .font(.song(11, weight: .semibold))
-                    .tracking(4)
-                    .foregroundStyle(.secondary)
-            }
-
-            let series = libraryStore.seriesCounts
-            if !series.isEmpty {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 Section {
-                    ForEach(series, id: \.name) { item in
-                        SidebarNavRow(title: item.name, systemImage: "square.stack", count: item.count)
-                            .lineLimit(1)
-                            .help(item.name)
-                            .sidebarDestination(.series(item.name), in: libraryStore)
-                            .contextMenu {
-                                Button("重命名丛书…") {
-                                    newSeriesName = item.name
-                                    renamingSeries = item.name
-                                }
-                                Button("移出丛书（\(item.count) 部）") {
-                                    libraryStore.renameSeries(item.name, to: "")
-                                }
-                            }
+                    scopeRow(nil, title: "全部馆藏", icon: "books.vertical")
+                    scopeRow(.classic, title: "古籍", icon: "book.closed")
+                    scopeRow(.modern, title: "现代图书", icon: "book")
+                    SidebarNavRow(
+                        title: "收藏",
+                        systemImage: "star",
+                        count: summary.favoriteCount
+                    )
+                    .sidebarDestination(.favorites, in: libraryStore)
+                    SidebarNavRow(title: "下载", systemImage: "arrow.down.circle") {
+                        if downloadStore.hasRunningTasks {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .help("有下载任务正在运行")
+                        }
                     }
-                } header: {
-                    Text("丛书")
-                        .font(.song(11, weight: .semibold))
-                        .tracking(4)
-                        .foregroundStyle(.secondary)
+                    .sidebarDestination(.downloads, in: libraryStore)
+                    SidebarNavRow(title: "统计", systemImage: "chart.bar")
+                        .sidebarDestination(.statistics, in: libraryStore)
+                }
+
+                if libraryStore.catalogScope == .modern {
+                    let tree = libraryStore.modernDirectories
+                    if let locations = tree.children[""] {
+                        Section {
+                            ForEach(locations, id: \.self) { path in
+                                DirectoryRow(path: path, tree: tree, expandedPaths: $expandedDirectoryPaths)
+                            }
+                        } header: { sidebarHeading("原文件夹") }
+                    }
+                } else {
+                    let counts = summary.classificationCounts
+                    Section {
+                        ForEach(libraryStore.children(of: nil)) { node in
+                            ClassificationSidebarRow(
+                                node: node,
+                                counts: counts,
+                                expandedClassificationIDs: $expandedClassificationIDs
+                            )
+                        }
+                    } header: {
+                        sidebarHeading("四库")
+                    }
+                }
+
+                let series = summary.series
+                if !series.isEmpty {
+                    Section {
+                        ForEach(series, id: \.name) { item in
+                            SidebarNavRow(title: item.name, systemImage: "square.stack", count: item.count)
+                                .lineLimit(1)
+                                .help(item.name)
+                                .sidebarDestination(.series(item.name), in: libraryStore)
+                                .contextMenu {
+                                    Button("重命名丛书…") {
+                                        newSeriesName = item.name
+                                        renamingSeries = item.name
+                                    }
+                                    Button("移出丛书（\(item.count) 部）") {
+                                        libraryStore.renameSeries(item.name, to: "")
+                                    }
+                                }
+                        }
+                    } header: {
+                        sidebarHeading("丛书")
+                    }
                 }
             }
+            .padding(.vertical, 4)
         }
         .alert("重命名丛书", isPresented: Binding(
             get: { renamingSeries != nil },
@@ -88,8 +99,6 @@ struct SidebarView: View {
         } message: {
             Text("该丛书下的所有书目会一起改名；两部丛书改成同名即合并。")
         }
-        .listStyle(.sidebar)
-        .scrollContentBackground(.hidden)
         .background(MuTianTheme.sidebarBackground)
         .navigationTitle("木天")
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -108,6 +117,26 @@ struct SidebarView: View {
         }
     }
 
+    private func sidebarHeading(_ title: String) -> some View {
+        Text(title)
+            .font(.song(11, weight: .semibold))
+            .tracking(3)
+            .foregroundStyle(.secondary)
+            .padding(.leading, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 5)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func scopeRow(_ scope: CatalogKind?, title: String, icon: String) -> some View {
+        let selected = libraryStore.catalogScope == scope && libraryStore.sidebarSelection == .all
+        return SidebarButton(isSelected: selected) {
+            if !selected { libraryStore.catalogScope = scope }
+        } label: {
+            SidebarNavRow(title: title, systemImage: icon, count: scope == nil ? libraryStore.catalogCount : 0)
+        }
+    }
+
     private func expandSelectedSection() {
         guard case .classification(let id) = libraryStore.sidebarSelection,
               let top = topAncestorID(of: id) else { return }
@@ -123,7 +152,33 @@ struct SidebarView: View {
     }
 }
 
-/// 侧栏顶部的名号：一方“木天”小印与馆名。
+private struct DirectoryRow: View {
+    @EnvironmentObject private var store: LibraryStore
+    let path: String
+    let tree: LibraryDirectories
+    @Binding var expandedPaths: Set<String>
+    var depth = 0
+
+    var body: some View {
+        let name = (path as NSString).lastPathComponent
+        let children = tree.children[path] ?? []
+        SidebarNavRow(title: name, systemImage: "folder", count: tree.counts[path] ?? 0)
+            .lineLimit(1)
+            .help(path)
+            .sidebarDestination(.folder(path), in: store, depth: depth, disclosure: children.isEmpty ? nil :
+                SidebarDisclosure(title: name, expanded: expandedPaths.contains(path)) { toggle(path, in: &expandedPaths) })
+        if expandedPaths.contains(path) {
+            ForEach(children, id: \.self) { child in
+                DirectoryRow(path: child, tree: tree, expandedPaths: $expandedPaths, depth: depth + 1)
+            }
+        }
+    }
+}
+
+private func toggle(_ key: String, in expanded: inout Set<String>) {
+    if !expanded.insert(key).inserted { expanded.remove(key) }
+}
+
 private struct SidebarBrandHeader: View {
     var body: some View {
         HStack(spacing: 11) {
@@ -133,7 +188,7 @@ private struct SidebarBrandHeader: View {
                     .font(.song(18, weight: .bold))
                     .tracking(3)
                     .foregroundStyle(MuTianTheme.ink)
-                Text("古籍资料库")
+                Text("电子书库")
                     .font(.system(size: 10))
                     .tracking(2.5)
                     .foregroundStyle(.secondary)
@@ -144,7 +199,7 @@ private struct SidebarBrandHeader: View {
         .padding(.top, 4)
         .padding(.bottom, 12)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("木天 古籍资料库")
+        .accessibilityLabel("木天 电子书库")
     }
 }
 
@@ -190,41 +245,68 @@ extension SidebarNavRow where Accessory == EmptyView {
     }
 }
 
-/// 选中行：淡墨底，左侧一道朱砂。
-private struct SidebarRowHighlight: View {
-    let isSelected: Bool
+private struct SidebarDisclosure {
+    let title: String
+    let expanded: Bool
+    let toggle: () -> Void
+}
+
+/// The disclosure and navigation buttons share the row with no gaps. Hover stays local to the row.
+private struct SidebarButton<Label: View>: View {
+    var isSelected = false
+    var minHeight: CGFloat = 32
+    var depth = 0
+    var disclosure: SidebarDisclosure?
+    let action: () -> Void
+    @ViewBuilder let label: Label
+    @State private var isHovered = false
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .fill(isSelected ? MuTianTheme.ink.opacity(0.075) : .clear)
-            .overlay(alignment: .leading) {
-                if isSelected {
-                    Capsule()
-                        .fill(MuTianTheme.cinnabar)
-                        .frame(width: 3)
-                        .padding(.vertical, 6)
-                        .padding(.leading, 1)
+        let indent = CGFloat(depth) * 12
+        HStack(spacing: 0) {
+            if let disclosure {
+                Button(action: disclosure.toggle) {
+                    Image(systemName: disclosure.expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, indent)
+                        .frame(width: 24 + indent, height: minHeight)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel((disclosure.expanded ? "收起" : "展开") + disclosure.title)
             }
-            .padding(.horizontal, 8)
+            Button(action: action) {
+                label
+                    .padding(.leading, disclosure == nil ? 16 + indent : 0)
+                    .padding(.trailing, 16)
+                    .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+        }
+        .buttonStyle(.plain)
+        .background {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(MuTianTheme.ink.opacity(isHovered ? 0.09 : (isSelected ? 0.075 : 0)))
+                .overlay(alignment: .leading) {
+                    if isSelected {
+                        Capsule().fill(MuTianTheme.cinnabar)
+                            .frame(width: 3).padding(.vertical, 6)
+                    }
+                }
+                .padding(.horizontal, 4)
+        }
+        .onHover { isHovered = $0 }
     }
 }
 
 private extension View {
-    /// 侧栏的一行：整行可点，选中态自绘，不使用系统的强调色高亮。
     @MainActor
-    func sidebarDestination(_ destination: SidebarSelection, in store: LibraryStore) -> some View {
-        let isSelected = store.sidebarSelection == destination
-        return Button {
-            store.sidebarSelection = destination
-        } label: {
-            self
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .listRowBackground(SidebarRowHighlight(isSelected: isSelected))
+    func sidebarDestination(_ destination: SidebarSelection, in store: LibraryStore, depth: Int = 0,
+                            disclosure: SidebarDisclosure? = nil) -> some View {
+        SidebarButton(isSelected: store.sidebarSelection == destination, depth: depth, disclosure: disclosure) {
+            if store.sidebarSelection != destination { store.sidebarSelection = destination }
+        } label: { self }
     }
 }
 
@@ -312,7 +394,7 @@ private struct SidebarFoldersFooter: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Button {
+        SidebarButton(minHeight: 39) {
             openWindow(id: LibraryFoldersWindow.id)
         } label: {
             HStack(spacing: 9) {
@@ -329,12 +411,9 @@ private struct SidebarFoldersFooter: View {
                     .monospacedDigit()
                     .foregroundStyle(.tertiary)
             }
-            .contentShape(Rectangle())
+            .padding(.horizontal, 6)
         }
-        .buttonStyle(.plain)
         .help("查看资料库来自哪些文件夹，添加或移除位置（⇧⌘L）")
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
         .background(MuTianTheme.sidebarBackground)
         .overlay(alignment: .top) {
             Rectangle()
@@ -345,45 +424,22 @@ private struct SidebarFoldersFooter: View {
     }
 }
 
-private struct ClassificationCounts {
-    private var direct: [String: Int] = [:]
-    private let store: LibraryStore
-
-    @MainActor
-    init(books: [Book], store: LibraryStore) {
-        self.store = store
-        for book in books {
-            direct[book.classificationID, default: 0] += 1
-        }
-    }
-
-    @MainActor
-    func total(for id: String) -> Int {
-        store.children(of: id).reduce(direct[id] ?? 0) { $0 + total(for: $1.id) }
-    }
-}
-
 private struct ClassificationSidebarRow: View {
     @EnvironmentObject private var libraryStore: LibraryStore
     let node: Classification
-    let counts: ClassificationCounts
+    let counts: [String: Int]
     @Binding var expandedClassificationIDs: Set<String>
+
+    var depth = 0
 
     var body: some View {
         let children = libraryStore.children(of: node.id)
-        if children.isEmpty {
-            rowLabel
-        } else {
-            DisclosureGroup(isExpanded: expandedBinding) {
-                ForEach(children) { child in
-                    ClassificationSidebarRow(
-                        node: child,
-                        counts: counts,
-                        expandedClassificationIDs: $expandedClassificationIDs
-                    )
-                }
-            } label: {
-                rowLabel
+        let expanded = expandedClassificationIDs.contains(node.id)
+        rowLabel.sidebarDestination(.classification(node.id), in: libraryStore, depth: depth, disclosure: children.isEmpty ? nil :
+            SidebarDisclosure(title: node.name, expanded: expanded) { toggle(node.id, in: &expandedClassificationIDs) })
+        if expanded {
+            ForEach(children) { child in
+                ClassificationSidebarRow(node: child, counts: counts, expandedClassificationIDs: $expandedClassificationIDs, depth: depth + 1)
             }
         }
     }
@@ -406,22 +462,10 @@ private struct ClassificationSidebarRow: View {
                     .foregroundStyle(MuTianTheme.ink.opacity(0.86))
             }
             Spacer(minLength: 4)
-            SidebarCount(value: counts.total(for: node.id))
+            SidebarCount(value: counts[node.id, default: 0])
         }
         .lineLimit(1)
         .padding(.vertical, node.parentID == nil ? 2 : 0)
-        .sidebarDestination(.classification(node.id), in: libraryStore)
     }
 
-    private var expandedBinding: Binding<Bool> {
-        Binding {
-            expandedClassificationIDs.contains(node.id)
-        } set: { isExpanded in
-            if isExpanded {
-                expandedClassificationIDs.insert(node.id)
-            } else {
-                expandedClassificationIDs.remove(node.id)
-            }
-        }
-    }
 }

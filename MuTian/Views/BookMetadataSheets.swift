@@ -39,20 +39,35 @@ struct SuggestingTextField: View {
 
 struct ProposalReview: Identifiable {
     enum Kind {
+        case publication
         case recognition
         case spreadsheet
+        case seriesMerge
 
         var title: String {
             switch self {
+            case .publication: return "核对出版信息"
             case .recognition: return "从文件名识别书目"
             case .spreadsheet: return "导入书目表格"
+            case .seriesMerge: return "合并相似丛书"
             }
         }
 
         var backupName: String {
             switch self {
+            case .publication: return "publication"
             case .recognition: return "recognition"
             case .spreadsheet: return "csv-import"
+            case .seriesMerge: return "series-merge"
+            }
+        }
+
+        var emptyMessage: String {
+            switch self {
+            case .publication: return "现有书目已包含可识别的出版信息，或文件没有可用字段。"
+            case .recognition: return "文件名里识别出的内容与现有书目一致。"
+            case .spreadsheet: return "表格内容与现有书目一致。"
+            case .seriesMerge: return "没有发现写法不同的同一部丛书。"
             }
         }
     }
@@ -60,6 +75,7 @@ struct ProposalReview: Identifiable {
     let id = UUID()
     let kind: Kind
     let proposals: [BookChangeProposal]
+    var issues: [String] = []
 }
 
 /// Lists every proposed field change with its own checkbox; nothing is written until “应用”.
@@ -72,12 +88,17 @@ struct ProposalReviewSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            if !review.issues.isEmpty {
+                DisclosureGroup("未能读取的文件（\(review.issues.count)）") {
+                    ScrollView { Text(review.issues.joined(separator: "\n")).textSelection(.enabled) }.frame(maxHeight: 80)
+                }.padding(.horizontal, 20)
+            }
             Rectangle().fill(MuTianTheme.hairline).frame(height: 1)
             if proposals.isEmpty {
                 DetailPlaceholder(
                     title: "没有需要修改的地方",
                     systemImage: "checkmark.circle",
-                    message: review.kind == .recognition ? "文件名里识别出的内容与现有书目一致。" : "表格内容与现有书目一致。"
+                    message: review.kind.emptyMessage
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -118,7 +139,11 @@ struct ProposalReviewSheet: View {
         let total = proposals.reduce(0) { $0 + $1.changes.count }
         guard books > 0 else { return "" }
         var text = "\(books) 部书目共 \(total) 处不同，已勾选 \(accepted) 处。"
-        if review.kind == .recognition {
+        if review.kind == .publication {
+            text += "点候选值可切换来源；多种写法、题名和未注明用途的日期由你勾选。"
+        } else if review.kind == .seriesMerge {
+            text += "丛书名后的序号、冒号后的书名会去掉，繁简写法视为同一部；序号移入空着的卷册。"
+        } else if review.kind == .recognition {
             text += "原值为空或取自文件名的默认勾选；你改过的内容默认不勾选。"
         }
         return text
@@ -192,6 +217,15 @@ private struct ProposalRow: View {
                     }
                 }
                 .toggleStyle(.checkbox)
+                if let choice = change.choices.first(where: { $0.value == change.newValue }) {
+                    if change.choices.count > 1 {
+                        Picker("候选值", selection: $change.newValue) {
+                            ForEach(change.choices, id: \.value) { option in Text(option.value).tag(option.value) }
+                        }.controlSize(.small)
+                    }
+                    Text(choice.source).font(.caption).foregroundStyle(.secondary)
+                        .textSelection(.enabled).padding(.leading, 22)
+                }
             }
         }
         .padding(.vertical, 10)
@@ -313,7 +347,10 @@ struct OnlineLookupSheet: View {
     @State private var message = ""
     @State private var hasSearched = false
 
-    private let lookupFields: [BookField] = [.title, .author, .dynasty, .publisher, .edition, .series]
+    private var lookupFields: [BookField] {
+        if let book, libraryStore.kind(of: book) == .modern { return [.title, .author, .publisher, .publicationYear, .series] }
+        return [.title, .author, .dynasty, .publisher, .edition, .series]
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

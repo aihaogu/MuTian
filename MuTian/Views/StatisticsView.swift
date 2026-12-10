@@ -10,43 +10,46 @@ struct StatisticsView: View {
     @EnvironmentObject private var libraryStore: LibraryStore
 
     var body: some View {
-        let books = libraryStore.books
-        let total = books.count
+        let summary = libraryStore.browseSummary
+        let total = summary.total
         let sections = sectionCounts()
         let maxSection = max(sections.map(\.count).max() ?? 0, 1)
 
         ScrollView {
             VStack(alignment: .leading, spacing: 40) {
-                PageMasthead(eyebrow: "资料库", title: "藏书统计", subtitle: "共 \(total.formatted()) 部")
+                PageMasthead(eyebrow: libraryStore.catalogScope?.rawValue ?? "全部馆藏", title: "藏书统计", subtitle: "\(total.formatted()) 条书目 · \(summary.physicalFileCount.formatted()) 个文件（影像按页图计）")
 
                 HStack(spacing: 0) {
                     MetricCell(title: "藏书", value: total)
                     metricDivider
-                    MetricCell(title: "收藏", value: books.filter(\.isFavorite).count)
+                    MetricCell(title: "收藏", value: summary.favoriteCount)
                     metricDivider
-                    MetricCell(title: "已整理", value: books.filter { $0.status != .pending }.count)
+                    MetricCell(title: "已整理", value: total - summary.statusCounts[.pending, default: 0])
                     metricDivider
-                    MetricCell(title: "待整理", value: books.filter { $0.status == .pending }.count)
+                    MetricCell(title: "待整理", value: summary.statusCounts[.pending, default: 0])
                     metricDivider
                     MetricCell(
                         title: "需校对",
-                        value: books.filter { $0.status == .needsProofreading }.count,
+                        value: summary.statusCounts[.needsProofreading, default: 0],
                         highlightsNonZero: true
                     )
                 }
 
-                VStack(alignment: .leading, spacing: 16) {
-                    SectionHeading(title: "四部", note: "经史子集")
-                    ProportionStrip(sections: sections, total: total)
-                        .padding(.bottom, 2)
-                    VStack(spacing: 0) {
-                        ForEach(sections) { section in
-                            SectionRow(
-                                section: section,
-                                fraction: Double(section.count) / Double(maxSection),
-                                share: total > 0 ? Double(section.count) / Double(total) : 0
-                            ) {
-                                libraryStore.sidebarSelection = .classification(section.id)
+                if libraryStore.catalogScope != .modern {
+                    let classicCount = sections.reduce(0) { $0 + $1.count }
+                    VStack(alignment: .leading, spacing: 16) {
+                        SectionHeading(title: "四部", note: "经史子集")
+                        ProportionStrip(sections: sections, total: classicCount)
+                            .padding(.bottom, 2)
+                        VStack(spacing: 0) {
+                            ForEach(sections) { section in
+                                SectionRow(
+                                    section: section,
+                                    fraction: Double(section.count) / Double(maxSection),
+                                    share: classicCount > 0 ? Double(section.count) / Double(classicCount) : 0
+                                ) {
+                                    libraryStore.sidebarSelection = .classification(section.id)
+                                }
                             }
                         }
                     }
@@ -54,9 +57,9 @@ struct StatisticsView: View {
 
                 HStack(alignment: .top, spacing: 44) {
                     VStack(alignment: .leading, spacing: 10) {
-                        SectionHeading(title: "文件类型")
+                        SectionHeading(title: "文件类型", note: "按文件数")
                         let rows = BookFileType.allCases
-                            .map { type in (type, books.filter { $0.fileType == type }.count) }
+                            .map { type in (type, summary.fileCounts[type, default: 0]) }
                             .filter { $0.1 > 0 }
                         if rows.isEmpty {
                             emptyNote
@@ -81,7 +84,7 @@ struct StatisticsView: View {
                             ForEach(BookStatus.allCases) { status in
                                 CountRow(
                                     title: status.rawValue,
-                                    count: books.filter { $0.status == status }.count,
+                                    count: summary.statusCounts[status, default: 0],
                                     action: { libraryStore.sidebarSelection = .status(status) }
                                 ) {
                                     Circle()
@@ -95,9 +98,7 @@ struct StatisticsView: View {
                     .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
 
-                let sources = libraryStore.sources
-                    .map { source in (source, books.filter { $0.sourceName == source }.count) }
-                    .sorted { $0.1 > $1.1 }
+                let sources = summary.sourcesByCount
                 if !sources.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         SectionHeading(title: "来源")

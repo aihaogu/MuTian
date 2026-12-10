@@ -23,8 +23,8 @@ then
 fi
 export PYINSTALLER_CONFIG_DIR="$ROOT_DIR/.build/pyinstaller-cache"
 "$VENV/bin/python" -m PyInstaller --noconfirm --clean --onedir --name bookget \
-  --collect-data certifi --paths "$ROOT_DIR/bookget_py" \
+  --collect-data certifi --paths "$ROOT_DIR/bookget" \
   --distpath "$ROOT_DIR/.build/bundled-downloader" \
   --workpath "$ROOT_DIR/.build/pyinstaller-work" \
-  --specpath "$ROOT_DIR/.build/pyinstaller-spec" "$ROOT_DIR/bin/bookget"
+  --specpath "$ROOT_DIR/.build/pyinstaller-spec" "$ROOT_DIR/bookget/bin/bookget"
 "$ROOT_DIR/.build/bundled-downloader/bookget/bookget" --version

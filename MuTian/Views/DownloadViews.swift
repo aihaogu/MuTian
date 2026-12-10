@@ -369,7 +369,7 @@ private struct DownloadTaskCard: View {
             Button("取消", systemImage: "stop.fill", action: cancel)
         } else if let book = importedBook {
             Button("查看书目", systemImage: "books.vertical") {
-                libraryStore.sidebarSelection = .all
+                libraryStore.catalogScope = nil
                 libraryStore.selectBook(book)
             }
         } else if task.status.isFinished {

@@ -21,6 +21,7 @@ struct LibraryListView: View {
     @EnvironmentObject private var libraryStore: LibraryStore
     @AppStorage("libraryBrowseMode") private var browseModeRaw = LibraryBrowseMode.covers.rawValue
     @State private var visibleBookLimit = 48
+    @State private var editionRequest: EditionSheetRequest?
     @State private var review: ProposalReview?
     @State private var batchTarget: BatchEditTarget?
 
@@ -79,6 +80,7 @@ struct LibraryListView: View {
         .paperScrollEdge()
         .hidingToolbarTitle()
         .modifier(LibraryToolbar(browseModeRaw: $browseModeRaw, filterMenu: filterMenu, catalogueMenu: catalogueMenu))
+        .sheet(item: $editionRequest) { EditionSheet(request: $0) }
         .sheet(item: $review) { review in
             ProposalReviewSheet(review: review)
         }
@@ -88,6 +90,7 @@ struct LibraryListView: View {
         .onChange(of: libraryStore.searchText) { _, _ in
             resetPagination()
         }
+        .onChange(of: libraryStore.catalogScope) { _, _ in resetPagination() }
         .onChange(of: libraryStore.sidebarSelection) { _, _ in
             resetPagination()
         }
@@ -106,15 +109,28 @@ struct LibraryListView: View {
 
     /// 书目 menu: actions on the ⌘-clicked books, or on the whole current list.
     private var catalogueMenu: some View {
-        let targets = libraryStore.batchTargetBooks
-        let scope = libraryStore.checkedBookIDs.isEmpty ? "当前列表 \(targets.count) 部" : "已选 \(targets.count) 部"
+        let availability = libraryStore.batchAvailability
+        let scope = libraryStore.checkedBookIDs.isEmpty ? "当前列表 \(availability.total) 部" : "已选 \(availability.total) 部"
         return Menu {
             Section(scope) {
                 Button("从文件名识别…", action: recognise)
-                Button("批量编辑…") { batchTarget = BatchEditTarget(bookIDs: Set(targets.map(\.id))) }
-                Button("导出表格…") { libraryStore.exportCSV(targets) }
+                Button("批量编辑…") { batchTarget = BatchEditTarget(bookIDs: Set(libraryStore.batchTargetBooks.map(\.id))) }
+                if libraryStore.catalogScope != .classic {
+                    Button("关联同版格式…") {
+                        editionRequest = EditionSheetRequest(mode: .formats, targets: modernBatchTargets, manualSelection: !libraryStore.checkedBookIDs.isEmpty)
+                    }.disabled(availability.modern < 2)
+                    Button("核对出版信息…") { editionRequest = EditionSheetRequest(mode: .metadata, targets: modernBatchTargets) }
+                        .disabled(availability.modern == 0)
+                    Button("编排所选分册…") { editionRequest = EditionSheetRequest(mode: .volumes, targets: modernBatchTargets) }
+                        .disabled(libraryStore.checkedBookIDs.count < 2 || availability.modern != availability.total)
+                }
+                Button("导出表格…") { libraryStore.exportCSV(libraryStore.batchTargetBooks) }
             }
             Divider()
+            Button("合并相似丛书…") {
+                review = ProposalReview(kind: .seriesMerge, proposals: BookRecognition.seriesMergeProposals(for: libraryStore.scopedBooks))
+            }
+            .help("把“某丛书050”“某丛书：某书”及繁简不同的写法归为同一部丛书")
             Button("导入表格…") {
                 if let proposals = libraryStore.proposalsFromCSV() {
                     review = ProposalReview(kind: .spreadsheet, proposals: proposals)
@@ -127,8 +143,12 @@ struct LibraryListView: View {
             Label("书目", systemImage: "text.book.closed")
                 .labelStyle(.titleAndIcon)
         }
-        .disabled(targets.isEmpty)
+        .disabled(availability.total == 0)
         .help("识别、批量编辑或导出书目；按住 ⌘ 点按书目可多选")
+    }
+
+    private var modernBatchTargets: [Book] {
+        libraryStore.batchTargetBooks.filter { libraryStore.kind(of: $0) == .modern }
     }
 
     private func recognise() {
@@ -142,17 +162,18 @@ struct LibraryListView: View {
     @ViewBuilder
     private var emptyState: some View {
         if !libraryStore.searchText.isEmpty {
-            DetailPlaceholder(title: "没有匹配的古籍", systemImage: "magnifyingglass", message: "换个关键词，或清除搜索后再看。")
+            DetailPlaceholder(title: "没有匹配的书目", systemImage: "magnifyingglass", message: "换个关键词，或清除搜索后再看。")
         } else if libraryStore.books.isEmpty {
-            DetailPlaceholder(title: "资料库还是空的", systemImage: "books.vertical", message: "点击工具栏的“导入”，选择本地古籍文件夹或 PDF。")
+            DetailPlaceholder(title: "资料库还是空的", systemImage: "books.vertical", message: "点击工具栏的“导入”，选择本地图书文件或文件夹。")
         } else {
-            DetailPlaceholder(title: "这里暂无古籍", systemImage: "tray", message: "当前分类或筛选下没有书目。")
+            DetailPlaceholder(title: "这里暂无书目", systemImage: "tray", message: "当前分类或筛选下没有书目。")
         }
     }
 
     private var selectionTitle: String {
         switch libraryStore.sidebarSelection {
         case .all, .downloads, .statistics: return "浏览"
+        case .folder(let path): return URL(fileURLWithPath: path).lastPathComponent
         case .favorites: return "收藏"
         case .status(let status): return status.rawValue
         case .classification(let id): return libraryStore.classificationName(for: id)
@@ -164,7 +185,9 @@ struct LibraryListView: View {
     private var masthead: (eyebrow: String, title: String) {
         switch libraryStore.sidebarSelection {
         case .all, .downloads, .statistics:
-            return ("资料库", "全部藏书")
+            return ("资料库", libraryStore.catalogScope?.rawValue ?? "全部馆藏")
+        case .folder(let path):
+            return ("现代图书", URL(fileURLWithPath: path).lastPathComponent)
         case .favorites:
             return ("资料库", "收藏")
         case .status(let status):
@@ -192,7 +215,7 @@ struct LibraryListView: View {
 
     private var filterMenu: some View {
         Menu {
-            Button("全部古籍") { libraryStore.sidebarSelection = .all }
+            Button("清除筛选") { libraryStore.sidebarSelection = .all }
             Section("整理状态") {
                 ForEach(BookStatus.allCases) { status in
                     filterButton(status.rawValue, selection: .status(status))
@@ -268,7 +291,7 @@ struct LibraryListView: View {
         }
         let top = parent ?? node
 
-        return SectionHeading(title: node?.name ?? "未分类", note: parent?.name ?? "") {
+        return SectionHeading(title: section.id == "modern" ? "现代图书" : node?.name ?? "未分类", note: parent?.name ?? "") {
             SealMark(
                 text: MuTianTheme.sectionGlyph(forClassificationID: top?.id ?? section.id, name: top?.name ?? ""),
                 color: MuTianTheme.sealColor(forClassificationID: top?.id ?? section.id),
@@ -288,9 +311,10 @@ struct LibraryListView: View {
 
         let knownIDs = Set(libraryStore.classifications.map(\.id))
         for book in books {
-            let id = knownIDs.contains(book.classificationID)
-                ? book.classificationID
-                : Classification.defaultUnclassifiedID
+            let id: String
+            if libraryStore.kind(of: book) == .modern { id = "modern" }
+            else if knownIDs.contains(book.classificationID) { id = book.classificationID }
+            else { id = Classification.defaultUnclassifiedID }
             if grouped[id] == nil {
                 grouped[id] = []
                 order.append(id)
@@ -361,13 +385,7 @@ private struct LibraryToolbar<FilterMenu: View, CatalogueMenu: View>: ViewModifi
     }
 
     private var importButton: some View {
-        Button {
-            libraryStore.presentImportPanel()
-        } label: {
-            Label("导入", systemImage: "square.and.arrow.down")
-                .labelStyle(.titleAndIcon)
-        }
-        .help("选择本地古籍文件夹或 PDF 加入资料库")
+        ImportBooksButton().labelStyle(.titleAndIcon)
     }
 
     private var rescanButton: some View {
@@ -427,9 +445,9 @@ private struct BookActions: View {
     let book: Book
 
     var body: some View {
-        OpenReaderWindowButton(book: book, title: "在新窗口中阅读")
+        OpenReaderWindowButton(book: libraryStore.preferredFile(for: book), title: "在新窗口中阅读")
         Divider()
-        Button(book.isFavorite ? "取消收藏" : "收藏") {
+        Button(libraryStore.isFavoriteEdition(book) ? "取消收藏" : "收藏") {
             libraryStore.toggleFavorite(book)
         }
         Button("在 Finder 中显示") {
@@ -509,6 +527,7 @@ private struct BookListButton: View {
 }
 
 private struct BookCoverView: View {
+    @EnvironmentObject private var libraryStore: LibraryStore
     let book: Book
     let isSelected: Bool
     var isChecked = false
@@ -518,7 +537,7 @@ private struct BookCoverView: View {
         VStack(alignment: .leading, spacing: 8) {
             BookCoverThumbnailView(book: book, isRaised: isHovering || isSelected)
                 .overlay(alignment: .topTrailing) {
-                    if book.isFavorite {
+                    if libraryStore.isFavoriteEdition(book) {
                         SealMark(text: "藏", size: 20)
                             .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
                             .padding(7)
@@ -572,7 +591,7 @@ private struct BookCoverView: View {
         if book.pageCount > 0 {
             return "\(book.pageCount.formatted()) 页"
         }
-        return book.fileType.rawValue
+        return book.formatName
     }
 }
 
@@ -596,6 +615,7 @@ private struct LoadMoreBooksView: View {
 }
 
 struct BookRowView: View {
+    @EnvironmentObject private var catalog: LibraryStore
     let book: Book
     var isChecked = false
 
@@ -618,7 +638,7 @@ struct BookRowView: View {
                     .lineLimit(1)
             }
 
-            if book.isFavorite {
+            if catalog.isFavoriteEdition(book) {
                 SealMark(text: "藏", size: 14)
                     .accessibilityLabel("已收藏")
             }

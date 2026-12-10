@@ -16,10 +16,10 @@ struct OnlineBookRecord: Identifiable, Hashable, Sendable {
         case .title: return title
         case .author: return author
         case .publisher: return publisher
-        case .edition: return year
+        case .edition, .publicationYear: return year
         case .series: return series
         case .dynasty: return dynasty
-        case .volume: return ""
+        case .volume, .isbn, .translator: return ""
         }
     }
 }

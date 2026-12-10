@@ -3,6 +3,7 @@ import Foundation
 struct LibrarySnapshot: Codable, Sendable {
     var books: [Book]
     var roots: [LibraryRoot]
+    var scans: [ScanReport]?
 }
 
 enum LibraryPathRepair {

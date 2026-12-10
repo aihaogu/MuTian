@@ -16,6 +16,7 @@ struct OpenLibraryFoldersButton: View {
 
 struct LibraryFoldersView: View {
     @EnvironmentObject private var libraryStore: LibraryStore
+    @State private var showMaintenance = false
     @State private var selection: Set<UUID> = []
     @State private var pendingRemoval: Set<UUID> = []
 
@@ -31,7 +32,7 @@ struct LibraryFoldersView: View {
             Divider()
 
             if libraryStore.roots.isEmpty {
-                DetailPlaceholder(title: "还没有资料库文件夹", systemImage: "folder.badge.plus", message: "点击下方“添加”，选择存放古籍的文件夹或 PDF。")
+                DetailPlaceholder(title: "还没有资料库文件夹", systemImage: "folder.badge.plus", message: "点击下方“添加”，选择图书文件或文件夹。")
             } else {
                 List(selection: $selection) {
                     ForEach(sortedRoots) { root in
@@ -49,6 +50,7 @@ struct LibraryFoldersView: View {
         }
         .frame(minWidth: 560, minHeight: 360)
         .tint(MuTianTheme.controlInk)
+        .sheet(isPresented: $showMaintenance) { LibraryMaintenanceView() }
         .confirmationDialog(removalTitle, isPresented: removalBinding) {
             Button("移除", role: .destructive) {
                 if libraryStore.removeRoots(pendingRemoval) {
@@ -68,12 +70,7 @@ struct LibraryFoldersView: View {
 
     private var bottomBar: some View {
         HStack(spacing: 10) {
-            Button {
-                libraryStore.presentImportPanel()
-            } label: {
-                Label("添加…", systemImage: "plus")
-            }
-            .help("添加文件夹或 PDF 并立即扫描")
+            ImportBooksButton(title: "添加…")
 
             Button {
                 pendingRemoval = selection
@@ -83,16 +80,15 @@ struct LibraryFoldersView: View {
             .disabled(selection.isEmpty || libraryStore.isScanning)
             .help("把选中的文件夹移出资料库")
 
+            Button("扫描与核对…") { showMaintenance = true }
             Spacer()
 
             if libraryStore.isScanning {
                 ProgressView()
                     .controlSize(.small)
-                Text("正在扫描…")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                Button("取消扫描") { libraryStore.cancelScan() }
             } else {
-                Text("\(libraryStore.roots.count) 个位置 · \(libraryStore.books.count) 部")
+                Text("\(libraryStore.roots.count) 个位置 · \(libraryStore.catalogCount) 条书目")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -115,6 +111,7 @@ struct LibraryFoldersView: View {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: root.path)])
         }
         .disabled(!FileManager.default.fileExists(atPath: root.path))
+        ImportBooksButton(title: "编目类型与导入选择…", location: root)
         Button("重新扫描") {
             Task { await libraryStore.rescan(root) }
         }
@@ -136,7 +133,7 @@ struct LibraryFoldersView: View {
 
     private var removalMessage: String {
         let count = libraryStore.booksRemoved(withRoots: pendingRemoval).count
-        let books = count == 0 ? "资料库中的书目不会减少。" : "\(count) 部书目会移出资料库，它们的收藏、备注和阅读进度一并清除。"
+        let books = count == 0 ? "资料库中的书目不会减少。" : "\(count) 条文件记录会移出资料库，它们的收藏、备注和阅读进度一并清除。"
         return "\(books)磁盘上的文件不会删除；移除前会自动备份资料库索引，之后可以重新添加。"
     }
 }
@@ -169,7 +166,7 @@ private struct LibraryFolderRow: View {
             Spacer(minLength: 12)
 
             VStack(alignment: .trailing, spacing: 2) {
-                Text("\(libraryStore.bookCount(in: root)) 部")
+                Text("\(root.kind.rawValue) · \(libraryStore.bookCount(in: root)) 部")
                     .monospacedDigit()
                 Text(exists ? scannedText : "找不到此位置")
                     .font(.caption)

@@ -1,5 +1,10 @@
 import Foundation
 
+enum CatalogKind: String, CaseIterable, Codable, Sendable {
+    case classic = "古籍"
+    case modern = "现代图书"
+}
+
 enum BookFileType: String, Codable, CaseIterable, Identifiable, Sendable {
     case pdf = "PDF"
     case imageSequence = "图片序列"
@@ -20,6 +25,20 @@ enum BookStatus: String, Codable, CaseIterable, Identifiable, Sendable {
     case proofread = "已校对"
 
     var id: String { rawValue }
+}
+
+struct PublicationFieldSource: Codable, Hashable, Sendable {
+    let value: String
+    let previousValue: String
+    let source: String
+}
+
+struct ScanStamp: Codable, Hashable, Sendable {
+    var bytes: Int64
+    var modified: Double
+    var identity: String
+    var catalog: CatalogKind
+    var root: String
 }
 
 struct Book: Identifiable, Codable, Hashable, Sendable {
@@ -49,6 +68,41 @@ struct Book: Identifiable, Codable, Hashable, Sendable {
     var publisher: String? = nil
     var seriesName: String? = nil
     var volume: String? = nil
+
+    // File identity and reading state stay on this record when formats share an edition.
+    var editionGroupID: UUID?
+    var separatedFormatIDs: Set<UUID>?
+    var volumeSetID: UUID?
+    var volumePosition: Int?
+
+    var scanStamp: ScanStamp?
+    var fileMissing: Bool?
+    var catalogOverride: CatalogKind?
+    var translator: String?
+    var publicationYear: String?
+    var isbn: String?
+    var publicationSources: [String: PublicationFieldSource]?
+
+    var translatorText: String {
+        get { translator ?? "" }
+        set { translator = newValue.nilIfEmpty }
+    }
+
+    var publicationYearText: String {
+        get { publicationYear ?? "" }
+        set { publicationYear = newValue.nilIfEmpty }
+    }
+
+    var isbnText: String {
+        get { isbn ?? "" }
+        set { isbn = newValue.nilIfEmpty }
+    }
+
+    var indexedFileCount: Int { fileType == .imageSequence ? pageRecords.count : 1 }
+
+    var formatName: String {
+        fileType == .imageSequence ? fileType.rawValue : URL(fileURLWithPath: localPath).pathExtension.uppercased()
+    }
 
     /// 出版社 / 出版者
     var publisherText: String {

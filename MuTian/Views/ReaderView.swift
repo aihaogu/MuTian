@@ -70,6 +70,9 @@ struct ReaderView: View {
             }
         }
         .background(MuTianTheme.paper)
+        .onChange(of: effectivePageCount) { _, count in
+            if book.fileType == .pdf, let count { libraryStore.recordPDFPageCount(count, for: book) }
+        }
         .onChange(of: currentPage) { _, newValue in
             libraryStore.updateReadProgress(bookID: book.id, page: newValue)
         }

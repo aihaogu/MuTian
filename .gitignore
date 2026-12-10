@@ -8,3 +8,6 @@ DerivedData/
 MuTianData/
 __pycache__/
 *.pyc
+downloads/
+docs/local/
+tools/*.app/

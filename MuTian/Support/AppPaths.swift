@@ -53,10 +53,8 @@ enum AppPaths {
             .deletingLastPathComponent()
         let candidates = [
             Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/bookget/bookget").path,
-            bundleRoot.appendingPathComponent("bin/bookget").path,
-            bundleRoot.appendingPathComponent("bookget/bookget").path,
-            FileManager.default.currentDirectoryPath + "/bin/bookget",
-            FileManager.default.currentDirectoryPath + "/bookget/bookget"
+            bundleRoot.appendingPathComponent("bookget/bin/bookget").path,
+            FileManager.default.currentDirectoryPath + "/bookget/bin/bookget"
         ]
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? ""
     }

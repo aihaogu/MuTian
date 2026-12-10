@@ -49,9 +49,8 @@ struct MuTianApp: App {
         }
         .commands {
             CommandMenu("资料库") {
-                Button("导入文件夹...") {
-                    libraryStore.presentImportPanel()
-                }
+                ImportBooksButton(title: "导入图书…")
+                    .environmentObject(libraryStore)
                 .keyboardShortcut("i", modifiers: [.command])
 
                 Button("重新扫描全部") {
@@ -67,6 +66,11 @@ struct MuTianApp: App {
                     .keyboardShortcut("l", modifiers: [.command, .shift])
             }
         }
+
+        Window("导入预览", id: "import-books") {
+            ImportBooksWindow().environmentObject(libraryStore)
+        }
+        .defaultSize(width: 740, height: 540)
 
         Window("资料库文件夹", id: LibraryFoldersWindow.id) {
             LibraryFoldersView()

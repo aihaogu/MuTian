@@ -10,34 +10,68 @@ private enum BookDetailTab: String, CaseIterable, Identifiable {
 struct BookDetailView: View {
     @EnvironmentObject private var libraryStore: LibraryStore
     let bookID: UUID?
+    @State private var fileID: UUID?
+    @State private var editionRequest: EditionSheetRequest?
+    @State private var error: String?
     @State private var tab: BookDetailTab = .metadata
     /// The reader stays alive once opened, so flipping between 书目 and 阅读 does not reload the file.
     @State private var readerOpened = false
 
     var body: some View {
         if let bookID, let book = libraryStore.books.first(where: { $0.id == bookID }) {
+            let files = libraryStore.editionFiles(for: book)
+            let file = files.first { $0.id == fileID } ?? libraryStore.preferredFile(for: book)
+            let volumes = libraryStore.volumes(of: book)
             VStack(spacing: 0) {
-                BookHeaderView(book: book, tab: $tab)
+                BookHeaderView(book: book, file: file, tab: $tab)
+                if files.count > 1 || !volumes.isEmpty {
+                    HStack {
+                        if files.count > 1 {
+                            Picker("阅读文件", selection: Binding(get: { file.id }, set: { fileID = $0 })) {
+                                ForEach(files) { item in
+                                    Text(item.formatName + " · " + URL(fileURLWithPath: item.localPath).lastPathComponent)
+                                        .tag(item.id)
+                                }
+                            }
+                            Button("拆开格式") {
+                                if !libraryStore.separateFormats(of: book) { error = "无法拆开，请检查索引备份或扫描状态。" }
+                            }
+                        }
+                        if !volumes.isEmpty {
+                            Menu("分册（\(volumes.count)）") {
+                                ForEach(volumes) { volume in
+                                    OpenReaderWindowButton(book: libraryStore.preferredFile(for: volume),
+                                                           title: "\(volume.volumePosition ?? 1) · " + volume.displayTitle)
+                                }
+                                Divider()
+                                Button("调整册序…") { editionRequest = EditionSheetRequest(mode: .volumes, targets: volumes) }
+                            }
+                        }
+                    }.controlSize(.small).padding(.horizontal, 12).padding(.vertical, 5)
+                }
                 Rectangle()
                     .fill(MuTianTheme.hairline)
                     .frame(height: 1)
                 ZStack {
                     if readerOpened || tab == .reader {
-                        ReaderView(book: book)
-                            .id("\(book.id)|\(book.localPath)")
+                        ReaderView(book: file)
+                            .id("\(file.id)|\(file.localPath)")
                             .opacity(tab == .reader ? 1 : 0)
                             .disabled(tab != .reader)
                             .accessibilityHidden(tab != .reader)
                     }
-                    BookMetadataEditor(book: book)
-                        .id(book.id)
+                    BookMetadataEditor(book: book, file: file)
+                        .id(file.id)
                         .opacity(tab == .metadata ? 1 : 0)
                         .disabled(tab != .metadata)
                         .accessibilityHidden(tab != .metadata)
                 }
             }
             .background(MuTianTheme.detailBackground)
-            .onChange(of: bookID) { _, _ in
+            .sheet(item: $editionRequest) { EditionSheet(request: $0) }
+            .alert("无法更新书目", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) { Button("好") { error = nil } } message: { Text(error ?? "") }
+            .onChange(of: bookID, initial: true) { _, _ in
+                fileID = libraryStore.preferredFile(for: book).id
                 tab = .metadata
                 readerOpened = false
             }
@@ -46,9 +80,9 @@ struct BookDetailView: View {
             }
         } else {
             DetailPlaceholder(
-                title: "未选择古籍",
+                title: "未选择书目",
                 systemImage: "books.vertical",
-                message: "在左侧书单中选择一部古籍。"
+                message: "在左侧书单中选择一本书。"
             )
         }
     }
@@ -57,6 +91,7 @@ struct BookDetailView: View {
 private struct BookHeaderView: View {
     @EnvironmentObject private var libraryStore: LibraryStore
     let book: Book
+    let file: Book
     @Binding var tab: BookDetailTab
 
     var body: some View {
@@ -86,22 +121,22 @@ private struct BookHeaderView: View {
             .labelsHidden()
             .fixedSize()
 
-            OpenReaderWindowButton(book: book)
+            OpenReaderWindowButton(book: file)
                 .labelStyle(.titleAndIcon)
                 .controlSize(.regular)
-                .disabled(!FileManager.default.fileExists(atPath: book.localPath))
+                .disabled(!FileManager.default.fileExists(atPath: file.localPath))
 
             HStack(spacing: 2) {
                 Button {
                     libraryStore.toggleFavorite(book)
                 } label: {
-                    Image(systemName: book.isFavorite ? "star.fill" : "star")
-                        .foregroundStyle(book.isFavorite ? MuTianTheme.cinnabar : .secondary)
+                    Image(systemName: libraryStore.isFavoriteEdition(book) ? "star.fill" : "star")
+                        .foregroundStyle(libraryStore.isFavoriteEdition(book) ? MuTianTheme.cinnabar : .secondary)
                 }
-                .help(book.isFavorite ? "取消收藏" : "收藏")
+                .help(libraryStore.isFavoriteEdition(book) ? "取消收藏" : "收藏")
 
                 Button {
-                    libraryStore.revealInFinder(book)
+                    libraryStore.revealInFinder(file)
                 } label: {
                     Image(systemName: "folder")
                 }
@@ -126,6 +161,8 @@ private struct BookHeaderView: View {
 struct BookMetadataEditor: View {
     @EnvironmentObject private var libraryStore: LibraryStore
     let book: Book
+    let file: Book
+    @State private var publication: EditionSheetRequest?
     @State private var recognition: ProposalReview?
     @State private var isLookingUp = false
 
@@ -136,6 +173,9 @@ struct BookMetadataEditor: View {
             VStack(alignment: .leading, spacing: 22) {
                 EditorSection(title: "基本书目") {
                     HStack(spacing: 12) {
+                        if libraryStore.kind(of: book) == .modern {
+                            Button("核对出版信息…") { publication = EditionSheetRequest(mode: .metadata, targets: [book]) }
+                        }
                         Button("从文件名识别…") {
                             let proposals = libraryStore.recognitionProposals(for: [book])
                             recognition = ProposalReview(kind: .recognition, proposals: proposals)
@@ -148,31 +188,67 @@ struct BookMetadataEditor: View {
                     .font(.callout)
                 } content: {
                     textRow("书名", \.title)
+                    EditorRow("格式") { Text(file.formatName).foregroundStyle(.secondary) }
                     textRow("卷册", \.volumeText, prompt: "如 第3册、卷一至卷七")
-                    textRow("作者", \.author, prompt: "如 王引之撰；李花蕾校点")
-                    textRow("朝代", \.dynasty)
+                    textRow("作者", \.author)
+                    if libraryStore.kind(of: book) == .modern {
+                        textRow("译者", \.translatorText)
+                        textRow("出版年", \.publicationYearText)
+                        textRow("ISBN", \.isbnText)
+                    } else {
+                        textRow("朝代", \.dynasty)
+                    }
                     textRow("出版社", \.publisherText, suggestions: libraryStore.publishers)
                     textRow("版本", \.edition, prompt: "如 1980、点校本、明刻本")
                     textRow("丛书", \.seriesText, prompt: "不属于丛书可留空", suggestions: libraryStore.seriesCounts.map(\.name), isLast: true)
                 } footer: {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("文件名")
-                        Text(book.fileName)
+                        Text(URL(fileURLWithPath: file.localPath).lastPathComponent)
                             .textSelection(.enabled)
                             .lineLimit(2)
                             .truncationMode(.middle)
                     }
                 }
 
-                EditorSection(title: "分类整理") {
-                    EditorRow("四库分类") {
-                        Picker("四库分类", selection: classificationBinding) {
-                            ForEach(libraryStore.classifications.sorted { $0.sortOrder < $1.sortOrder }) { node in
-                                Text(libraryStore.classificationName(for: node.id)).tag(node.id)
+                if let sources = book.publicationSources, !sources.isEmpty {
+                    DisclosureGroup("已采用的出版信息来源") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(sources.keys.sorted(), id: \.self) { key in
+                                if let evidence = sources[key] {
+                                    Text(key + " · " + evidence.value).font(.callout.bold())
+                                    Text(evidence.source).font(.caption).foregroundStyle(.secondary)
+                                    if !evidence.previousValue.isEmpty {
+                                        Text("采用前：" + evidence.previousValue).font(.caption)
+                                    }
+                                }
                             }
+                        }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                    }
+                }
+
+                EditorSection(title: "分类整理") {
+                    EditorRow("编目类型") {
+                        Picker("编目类型", selection: Binding(get: { book.catalogOverride }, set: { value in
+                            guard var current = libraryStore.books.first(where: { $0.id == book.id }) else { return }
+                            current.catalogOverride = value
+                            libraryStore.update(current)
+                            libraryStore.syncSelectionWithFilter()
+                        })) {
+                            Text("跟随位置").tag(nil as CatalogKind?)
+                            ForEach(CatalogKind.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+                        }.labelsHidden().fixedSize()
+                    }
+                    if libraryStore.kind(of: book) == .classic {
+                        EditorRow("四库分类") {
+                            Picker("四库分类", selection: classificationBinding) {
+                                ForEach(libraryStore.classifications.sorted { $0.sortOrder < $1.sortOrder }) { node in
+                                    Text(libraryStore.classificationName(for: node.id)).tag(node.id)
+                                }
+                            }
+                            .labelsHidden()
+                            .fixedSize()
                         }
-                        .labelsHidden()
-                        .fixedSize()
                     }
                     EditorRow("整理状态") {
                         Picker("整理状态", selection: statusBinding) {
@@ -191,24 +267,27 @@ struct BookMetadataEditor: View {
                 EditorSection(title: "来源和备注") {
                     textRow("来源", \.sourceName)
                     textRow("来源链接", \.sourceURL)
-                    EditorRow("备注", isLast: true) {
-                        DraftTextField(title: "备注", value: book.notes, axis: .vertical) { commit(\.notes, $0) }
+                    EditorRow("文件备注", isLast: true) {
+                        DraftTextField(title: "文件备注", value: file.notes, axis: .vertical) { value in
+                            guard var current = libraryStore.books.first(where: { $0.id == file.id }), current.notes != value else { return }
+                            current.notes = value
+                            libraryStore.update(current)
+                        }
                     }
                 }
 
                 EditorSection(title: "文件") {
-                    EditorRow("格式") { Text(book.fileType.rawValue).foregroundStyle(.secondary) }
-                    if book.pageCount > 0 {
-                        EditorRow("页数") { Text("\(book.pageCount) 页").foregroundStyle(.secondary) }
+                    if file.pageCount > 0 {
+                        EditorRow("页数") { Text("\(file.pageCount) 页").foregroundStyle(.secondary) }
                     }
                     EditorRow("位置", isLast: true) {
-                        Text(book.localPath)
+                        Text(file.localPath)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
                             .truncationMode(.middle)
                             .multilineTextAlignment(.trailing)
                             .textSelection(.enabled)
-                            .help(book.localPath)
+                            .help(file.localPath)
                     }
                 }
             }
@@ -216,6 +295,7 @@ struct BookMetadataEditor: View {
             .padding(.vertical, 18)
         }
         .background(MuTianTheme.detailBackground)
+        .sheet(item: $publication) { EditionSheet(request: $0) }
         .sheet(item: $recognition) { review in
             ProposalReviewSheet(review: review)
         }
